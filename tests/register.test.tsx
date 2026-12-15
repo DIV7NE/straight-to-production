@@ -1,4 +1,4 @@
-import { expect, test } from 'claude-code/testing'
+import { expect, mock, test } from 'claude-code/testing'
 
 type On = Parameters<NonNullable<Parameters<typeof test>[2]>>[1]
 
@@ -217,3 +217,47 @@ test('the ✕ hides the bar until the task list changes', async ($, on) => {
   await $.tool.call({ tool: 'TaskCreate', subject: 'Add export' } as never)
   expect(await bandText($, 'terminal')).toContain('0/2')
 })
+
+for (const surface of ['terminal', 'desktop'] as const) {
+  test(`the agents panel opens with the first subagent and shows a card per agent (${surface})`, async ($, on) => {
+    rig(on, {})
+    const opened: string[] = []
+    let n = 0
+    mock.clock(on, { now: 1_000_000 })
+    on('agent.spawn', async () => ({ model: 'claude-sonnet-5-5', agentId: `a${++n}` }) as never)
+    on('agent.list', async () => ({ value: [{ id: 'a1', tokenCount: 7_600_000, effort: 'medium', model: 'claude-sonnet-5-5' }] }) as never)
+    on('agent.report', async ($, e) => ({ text: (e as { text: string }).text }) as never)
+    on('session.usage', async () => ({ value: { startedAt: 0, context: {}, rateLimits: [], cost: { usd: 45.51 } } }) as never)
+    on('ui.open', async ($, e) => {
+      opened.push((e as { id: string }).id)
+      return { value: { isPlaced: true } } as never
+    })
+    await $.session.start({ cwd: '/proj', surface, isInteractive: true })
+
+    await $.agent.spawn({ tool_use_id: 's1', prompt: 'x', description: 'Research frontier models', subagentType: 'general-purpose' } as never)
+    await $.agent.spawn({ tool_use_id: 's2', prompt: 'x', description: 'Research testing', subagentType: 'general-purpose' } as never)
+    expect(opened).toEqual(['stpx-agents'])
+
+    await $.tool.call({ tool: 'Read', file_path: '/proj/notes.md', agentId: 'a1' } as never)
+    await $.tool.call({ tool: 'WebFetch', url: 'https://docs.example.com/x', agentId: 'a1' } as never)
+    await $.agent.report({ agentId: 'a1', subagentType: 'general-purpose', status: 'completed', text: 'done' } as never)
+
+    const ui = await $.ui.mount({
+      plugin: 'stpx',
+      surface,
+      component: 'Pane',
+      requestId: 'stpx-agents',
+      props: { title: 'stpx agents', isFocused: false, bodyColumns: 60, placement: 'dock', scroll: {}, view: {} },
+    } as never)
+    const text = (await ui.find({ type: 'Box' }))?.text ?? ''
+    await ui.unmount()
+    expect(text).toContain('2 subagents in this chat')
+    expect(text).toContain('$45.51')
+    expect(text).toContain('7.6M')
+    expect(text).toContain('Running · 1')
+    expect(text).toContain('Finished · 1')
+    expect(text).toContain('Done · 2 steps')
+    expect(text).toContain('Opening docs.example.com')
+    expect(text).toContain('general-purpose · claude-sonnet-5-5 · medium')
+  })
+}

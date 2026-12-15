@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { TIERS, isOnTier, isSource, isTestCommand, parseBrief, riskOf, signalsIn } from '../hooks/rules'
+import { TIERS, describeStep, formatDuration, formatTokens, isOnTier, isSource, isTestCommand, parseBrief, riskOf, signalsIn } from '../hooks/rules'
 
 test('destructive commands that reach outside the project are flagged', async () => {
   for (const command of [
@@ -79,4 +79,19 @@ test('the current model is matched to a tier by family', async () => {
   expect(isOnTier('claude-mythos-5-2', mythos!)).toBe(true)
   expect(isOnTier('claude-fable-5-2', sonnet!)).toBe(false)
   expect(isOnTier('', haiku!)).toBe(false)
+})
+
+test('a subagent step reads as what it is doing', async () => {
+  expect(describeStep('Read', { file_path: 'D:\\p\\src\\app.ts' })).toBe('Reading app.ts')
+  expect(describeStep('Bash', { command: 'npm test', description: 'Run the tests' })).toBe('Running: Run the tests')
+  expect(describeStep('WebFetch', { url: 'https://docs.example.com/a/b' })).toBe('Opening docs.example.com')
+  expect(describeStep('mcp__ctx__query', {})).toBe('Using query')
+})
+
+test('tokens and durations are formatted for the panel', async () => {
+  expect(formatTokens(950)).toBe('950')
+  expect(formatTokens(41_900_000)).toBe('41.9M')
+  expect(formatTokens(12_400)).toBe('12k')
+  expect(formatDuration(577_000)).toBe('9:37')
+  expect(formatDuration(3_725_000)).toBe('1:02:05')
 })

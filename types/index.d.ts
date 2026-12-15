@@ -5,6 +5,8 @@ export type TaskStatus = 'pending' | 'in_progress' | 'completed'
 export type Task = { id?: string; text: string; status: TaskStatus }
 export type TestState = 'none' | 'pass' | 'fail' | 'stale'
 export type RouterMode = 'off' | 'suggest' | 'auto'
+export type AgentRun = 'running' | 'completed' | 'failed' | 'stopped'
+export type AgentCard = { id: string; title: string; type: string; model: string; status: AgentRun; startedAt: number; endedAt?: number; tokens: number; steps: string[]; stepCount: number; color: number }
 export type RoutePick = { name: string; model: string; effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' }
 
 declare module 'claude-code' {
@@ -20,6 +22,7 @@ declare module 'claude-code' {
       isBarHidden: boolean
       router: RouterMode
       pick: RoutePick | null
+      agents: AgentCard[]
     }
   }
 }

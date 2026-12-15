@@ -103,3 +103,48 @@ export const MODE_SETS: readonly ModeSet[] = [
 export function modeSetFor(label: string | undefined): ModeSet | undefined {
   return MODE_SETS.find(m => m.label === label)
 }
+
+const base = (p: unknown) => (typeof p === 'string' ? (p.split(/[\\/]/).pop() ?? p) : '')
+const short = (s: unknown, n: number) => {
+  const t = typeof s === 'string' ? s.replace(/\s+/g, ' ').trim() : ''
+  return t.length > n ? `${t.slice(0, n - 1)}…` : t
+}
+
+/** One line for a subagent's step, from the tool it called and that call's input. */
+export function describeStep(tool: string, input: Record<string, unknown>): string {
+  switch (tool) {
+    case 'Bash':
+    case 'PowerShell':
+      return `Running: ${short(input.description ?? input.command, 60)}`
+    case 'Read':
+      return `Reading ${base(input.file_path)}`
+    case 'Write':
+      return `Writing ${base(input.file_path)}`
+    case 'Edit':
+    case 'MultiEdit':
+      return `Editing ${base(input.file_path)}`
+    case 'Grep':
+    case 'Glob':
+      return `Searching ${short(input.pattern, 50)}`
+    case 'WebSearch':
+      return `Searching the web: ${short(input.query, 50)}`
+    case 'WebFetch': {
+      const url = typeof input.url === 'string' ? input.url : ''
+      return `Opening ${url.replace(/^https?:\/\//, '').split('/')[0] || 'a page'}`
+    }
+    default:
+      return `Using ${tool.replace(/^mcp__[^_]+__/, '')}`
+  }
+}
+
+export function formatTokens(n: number): string {
+  return n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n)
+}
+
+export function formatDuration(ms: number): string {
+  const s = Math.max(0, Math.round(ms / 1000))
+  const h = Math.floor(s / 3600)
+  const m = Math.floor((s % 3600) / 60)
+  const sec = String(s % 60).padStart(2, '0')
+  return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${sec}` : `${m}:${sec}`
+}

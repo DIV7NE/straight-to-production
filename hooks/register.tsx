@@ -1,8 +1,8 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { RouterMode, Signals, Task, TaskStatus, TestState } from '../types'
-import { MODE_SETS, TIERS, isOnTier, isSource, isTestCommand, modeSetFor, parseBrief, riskOf, signalsIn, tierFor } from './rules'
+import type { AgentCard, RouterMode, Signals, Task, TaskStatus, TestState } from '../types'
+import { MODE_SETS, TIERS, describeStep, formatDuration, formatTokens, isOnTier, isSource, isTestCommand, modeSetFor, parseBrief, riskOf, signalsIn, tierFor } from './rules'
 import type { ModeSet } from './rules'
 import { BAR_COLORS, BAR_H, barCells, barSvg } from './bar'
 
@@ -14,6 +14,17 @@ const isAutopilot = atom({ plugin: 'stpx', key: 'isAutopilot' } as const, false)
 const isOwnership = atom({ plugin: 'stpx', key: 'isOwnership' } as const, false)
 const isDetailed = atom({ plugin: 'stpx', key: 'isDetailed' } as const, false)
 const isBarHidden = atom({ plugin: 'stpx', key: 'isBarHidden' } as const, false)
+const agents = atom({ plugin: 'stpx', key: 'agents' } as const, [])
+const PANE = 'stpx-agents'
+const MAX_CARDS = 40
+const CARD_COLORS = ['#d97757', '#14b8a6', '#eab308', '#22c55e', '#3b82f6', '#ec4899'] as const
+
+/** Logs a subagent's tool call on its card: the last three steps and a count. */
+async function noteStep($: EngineInterface, agentId: string, line: string) {
+  await update($, agents, cards =>
+    cards.map(c => (c.id === agentId ? { ...c, steps: [...c.steps, line].slice(-3), stepCount: c.stepCount + 1 } : c)),
+  )
+}
 
 /** Replaces the task list; a list that changed brings a dismissed bar back. */
 async function setTasks($: EngineInterface, change: (list: Task[]) => Task[]) {
@@ -145,7 +156,7 @@ export const register: Register = (on, options) => {
     const r = await next(e)
     core = String(await $.fs.read(`${$.plugin.root}/core.md`)).trim()
     await loadBrief($)
-    const saved = await $.store.get('router')
+    const saved = await $.store.get('router').catch(() => undefined)
     if (saved === 'suggest' || saved === 'auto') await update($, router, () => saved)
     return r
   }).catch(($, e, next) => next(e))
@@ -234,8 +245,12 @@ export const register: Register = (on, options) => {
 
   on('tool.call', async ($, e, next) => {
     const r = await next(e)
-    if (r.deny !== undefined || e.agentId) return r
     const args = e as unknown as Record<string, unknown>
+    if (e.agentId) {
+      if (r.deny === undefined) await noteStep($, e.agentId, describeStep(e.tool, args))
+      return r
+    }
+    if (r.deny !== undefined) return r
     const path = typeof args.file_path === 'string' ? args.file_path : typeof args.notebook_path === 'string' ? args.notebook_path : ''
 
     if (EDIT_TOOLS.has(e.tool) && path) {
@@ -272,6 +287,102 @@ export const register: Register = (on, options) => {
         'Continue with them and tick each one in the brief once its check passes. If one cannot be done here, say why in the brief and stop.',
     }
   }).catch(($, e, next) => next(e))
+
+  // The subagent panel: a card per subagent, opened the first time one starts.
+  on('agent.spawn', async ($, e, next) => {
+    const r = await next(e)
+    if (!r.agentId) return r
+    const id = r.agentId
+    const startedAt = await $.clock.now()
+    const list = await read($, agents)
+    const card: AgentCard = {
+      id,
+      title: e.description,
+      type: e.subagentType,
+      model: r.model ?? '',
+      status: 'running',
+      startedAt,
+      tokens: 0,
+      steps: [],
+      stepCount: 0,
+      color: list.length % CARD_COLORS.length,
+    }
+    await update($, agents, cards => [...cards.filter(c => c.id !== id), card].slice(-MAX_CARDS))
+    if (list.length === 0) void $.ui.open({ id: PANE, title: 'stpx agents' })
+    return r
+  }).catch(($, e, next) => next(e))
+
+  on('agent.report', async ($, e, next) => {
+    const r = await next(e)
+    const endedAt = await $.clock.now()
+    const live = (await $.agent.list()).find(a => a.id === e.agentId)
+    await update($, agents, cards =>
+      cards.map(c => (c.id === e.agentId ? { ...c, status: e.status, endedAt, tokens: live?.tokenCount ?? c.tokens } : c)),
+    )
+    return r
+  }).catch(($, e, next) => next(e))
+
+  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+    const { Box, Progress, Text } = $.ui.resolve(e)
+    const cards = await read($, agents)
+    const live = new Map((await $.agent.list().catch(() => [])).map(a => [a.id, a]))
+    const now = await $.clock.now()
+    const usage = await $.session.usage().catch(() => null)
+    const tokensOf = (c: AgentCard) => live.get(c.id)?.tokenCount || c.tokens
+    const totalTokens = cards.reduce((n, c) => n + tokensOf(c), 0)
+    const first = Math.min(...cards.map(c => c.startedAt))
+    const last = cards.some(c => c.status === 'running') ? now : Math.max(...cards.map(c => c.endedAt ?? now))
+    const running = cards.filter(c => c.status === 'running')
+    const finished = cards.filter(c => c.status !== 'running')
+
+    if (cards.length === 0) return <Text dimColor>No subagents in this chat yet.</Text>
+
+    const stat = (label: string, value: string) => (
+      <Box key={label} flexDirection="column" borderStyle="round" paddingX={1} flexGrow={1}>
+        <Text dimColor>{label}</Text>
+        <Text bold color={BAR_COLORS.MID}>{value}</Text>
+      </Box>
+    )
+
+    const card = (c: AgentCard) => {
+      const a = live.get(c.id)
+      const color = c.status === 'failed' ? 'red' : CARD_COLORS[c.color]!
+      const state = c.status === 'running' ? 'Working' : c.status === 'completed' ? 'Done' : c.status === 'failed' ? 'Failed' : 'Stopped'
+      const effort = a?.effort !== undefined ? ` · ${a.effort}` : ''
+      return (
+        <Box key={c.id} flexDirection="column" borderStyle="round" paddingX={1} marginBottom={1}>
+          <Box flexDirection="row" justifyContent="space-between">
+            <Text bold wrap="truncate-end">{c.title}</Text>
+            <Text color={c.status === 'completed' ? 'green' : undefined}>{c.status === 'completed' ? '✓' : c.status === 'running' ? '…' : '✗'}</Text>
+          </Box>
+          <Box flexDirection="row" justifyContent="space-between">
+            <Text dimColor wrap="truncate-end">{`${c.type} · ${a?.model ?? c.model}${effort}`}</Text>
+            <Text dimColor>{`${formatTokens(tokensOf(c))} tokens · ${formatDuration((c.endedAt ?? now) - c.startedAt)}`}</Text>
+          </Box>
+          <Text color={c.status === 'running' ? BAR_COLORS.MID : c.status === 'completed' ? 'green' : 'red'}>{`${state} · ${c.stepCount} steps`}</Text>
+          {c.steps.map((s, i) => (
+            <Text key={`s${i}`} dimColor wrap="truncate-end">{s}</Text>
+          ))}
+          <Progress label={c.title} value={c.status === 'running' ? undefined : 1} max={1} valueText={`${c.stepCount} steps`} color={color} />
+        </Box>
+      )
+    }
+
+    return (
+      <Box flexDirection="column">
+        <Text color="green">{`${cards.length} subagent${cards.length === 1 ? '' : 's'} in this chat`}</Text>
+        <Box flexDirection="row" gap={1}>
+          {stat('Total chat cost', usage?.cost ? `$${usage.cost.usd.toFixed(2)}` : 'unknown')}
+          {stat('Subagent tokens', formatTokens(totalTokens))}
+          {stat('Time', formatDuration(last - first))}
+        </Box>
+        {running.length > 0 ? <Text bold color={BAR_COLORS.MID}>{`Running · ${running.length}`}</Text> : null}
+        {running.map(card)}
+        {finished.length > 0 ? <Text bold color={BAR_COLORS.DEEP}>{`Finished · ${finished.length}`}</Text> : null}
+        {finished.map(card)}
+      </Box>
+    )
+  })
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     const drawn = await next(e)
@@ -364,6 +475,7 @@ export const register: Register = (on, options) => {
             await $.store.set('router', nextMode)
           }}
         />
+        <Button key="agents" plain label="agents" onPress={() => void $.ui.open({ id: PANE, title: 'stpx agents' })} />
         <Button key="details" plain label={detailed ? 'less' : 'more'} onPress={() => update($, isDetailed, v => !v)} />
       </Box>
     )
