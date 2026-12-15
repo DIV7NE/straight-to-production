@@ -25,6 +25,8 @@ Requires a Claude Code release with plugin hooks modules (developed against 2.1.
 - **ownership**: tells the agent to treat the project as its own and fix design problems at the root. This produces broader changes and more output, so it is off by default.
 - **router**: picks the model and effort for each prompt with one small-model call, from Haiku for trivial work up to Mythos for security research. `suggest` only tells you; `auto` switches.
 
+**The agents panel.** A side pane opens with the first subagent of a chat: a card per subagent with its task, model and effort, tokens, time, last steps and a progress bar, under totals for chat cost, subagent tokens and time. The band's `agents` button reopens it.
+
 **The guard.** Commands that delete outside the project, force-push, hard-reset, format disks or drop database tables ask for your confirmation first, even when Bash is pre-approved.
 
 ## Commands
