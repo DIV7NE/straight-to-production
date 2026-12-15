@@ -2,7 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
 import type { AgentCard, RouterMode, Signals, Task, TaskStatus, TestState } from '../types'
-import { MODE_SETS, TIERS, describeStep, formatDuration, formatTokens, isOnTier, isPlumbing, prettyModel, isSource, isTestCommand, modeSetFor, parseBrief, riskOf, signalsIn, tierFor } from './rules'
+import { MODE_SETS, TIERS, shortenOutput, describeStep, formatDuration, formatTokens, isOnTier, isPlumbing, prettyModel, isSource, isTestCommand, modeSetFor, parseBrief, riskOf, signalsIn, tierFor } from './rules'
 import type { ModeSet } from './rules'
 import { BAR_COLORS, BAR_H, barCells, barSvg } from './bar'
 import { CARD_BAR, CRITTER_H, CRITTER_W, cardBarSvg, critterSvg } from './art'
@@ -19,6 +19,15 @@ const agents = atom({ plugin: 'stpx', key: 'agents' } as const, [])
 const PANE = 'stpx-agents'
 const MAX_CARDS = 40
 const CARD_COLORS = ['#d97757', '#14b8a6', '#eab308', '#22c55e', '#3b82f6', '#ec4899'] as const
+
+/** Shell output reaches the model shortened by `shortenOutput`; every other result passes as it came. */
+function shortenShell<R extends { result?: unknown }>(tool: string, r: R): R {
+  if ((tool !== 'Bash' && tool !== 'PowerShell') || !r.result || typeof r.result !== 'object') return r
+  const out = r.result as { stdout?: unknown; stderr?: unknown }
+  const stdout = typeof out.stdout === 'string' ? shortenOutput(out.stdout) : out.stdout
+  const stderr = typeof out.stderr === 'string' ? shortenOutput(out.stderr) : out.stderr
+  return stdout === out.stdout && stderr === out.stderr ? r : { ...r, result: { ...out, stdout, stderr } }
+}
 
 /** Logs a subagent's tool call on its card: the last three steps and a count. */
 async function noteStep($: EngineInterface, agentId: string, line: string) {
@@ -245,7 +254,7 @@ export const register: Register = (on, options) => {
   }
 
   on('tool.call', async ($, e, next) => {
-    const r = await next(e)
+    const r = shortenShell(e.tool, await next(e))
     const args = e as unknown as Record<string, unknown>
     if (e.agentId) {
       if (r.deny === undefined && !isPlumbing(e.tool)) await noteStep($, e.agentId, describeStep(e.tool, args))
@@ -478,6 +487,13 @@ export const register: Register = (on, options) => {
     const testMark = { none: ['tests ◌', 'gray'], pass: ['tests ✓', 'green'], fail: ['tests ✗', 'red'], stale: ['tests ~', 'yellow'] }[t] as [string, string]
     const flags = signalCount(s)
     const tier = b?.bar === 'production' || b?.bar === 'prod' ? 'PROD' : b?.bar === 'mvp' ? 'MVP' : ''
+    // Real figures only: the context window's fill and the session's cost as /cost counts it.
+    const spent = await $.session.usage().catch(() => null)
+    const percent = spent?.context.percent
+    const context = [percent !== undefined ? `context ${Math.round(percent)}%` : '', spent?.cost ? `$${spent.cost.usd.toFixed(2)}` : '']
+      .filter(Boolean)
+      .join(' · ')
+    const contextColor = percent !== undefined && percent >= 80 ? 'red' : percent !== undefined && percent >= 60 ? 'yellow' : 'gray'
     const routeLabel = mode === 'off' ? 'router off' : `router ${mode}${chosen ? `: ${chosen.name}` : ''}`
     const chip = (key: string, text: string, color?: string) => (
       <Box key={key} flexShrink={0}>
@@ -493,6 +509,7 @@ export const register: Register = (on, options) => {
         {isTasks && checks.length > 0 ? chip('checks', `done ${checked}/${checks.length}`, checked === checks.length ? 'green' : undefined) : null}
         {chip('tests', testMark[0], testMark[1])}
         {flags > 0 ? chip('flags', `⚠ ${flags} leftovers`, 'yellow') : null}
+        {context ? chip('context', context, contextColor) : null}
         <Button key="autopilot" plain label={autopilot ? 'autopilot on' : 'autopilot off'} onPress={() => update($, isAutopilot, v => !v)} />
         <Button key="ownership" plain label={ownership ? 'ownership on' : 'ownership off'} onPress={() => update($, isOwnership, v => !v)} />
         <Button
