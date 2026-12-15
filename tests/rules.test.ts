@@ -1,0 +1,82 @@
+import { expect, test } from 'claude-code/testing'
+
+import { TIERS, isOnTier, isSource, isTestCommand, parseBrief, riskOf, signalsIn } from '../hooks/rules'
+
+test('destructive commands that reach outside the project are flagged', async () => {
+  for (const command of [
+    'rm -rf /',
+    'rm -rf ~/projects',
+    'rm -fr ../other',
+    'sudo rm -r -f /var/lib',
+    'Remove-Item -Recurse -Force C:\\Users\\me',
+    'Remove-Item C:\\data -Recurse',
+    'git push --force origin main',
+    'git push -f',
+    'git reset --hard HEAD~3',
+    'git clean -fdx',
+    'mkfs.ext4 /dev/sdb1',
+    'dd if=image.iso of=/dev/sdb bs=4M',
+    'Format-Volume -DriveLetter E',
+    'psql -c "DROP TABLE users"',
+  ]) {
+    expect(riskOf(command), command).toBeDefined()
+  }
+})
+
+test('everyday commands pass without a prompt', async () => {
+  for (const command of [
+    'rm -rf node_modules',
+    'rm -rf ./dist build',
+    'rm file.txt',
+    'Remove-Item .\\out -Recurse',
+    'git push origin main',
+    'git push --force-with-lease',
+    'git reset --soft HEAD~1',
+    'npm test',
+    'ls -la /',
+    'echo "rm -rf is dangerous"',
+  ]) {
+    expect(riskOf(command), command).toBeUndefined()
+  }
+})
+
+test('test runners are recognised across stacks', async () => {
+  for (const command of ['npm test', 'pnpm run test', 'pytest -q', 'cargo test', 'go test ./...', 'dotnet test', 'npx vitest run', 'claude plugin test .']) {
+    expect(isTestCommand(command), command).toBe(true)
+  }
+  for (const command of ['npm install', 'git status', 'cat test.txt']) {
+    expect(isTestCommand(command), command).toBe(false)
+  }
+})
+
+test('the brief yields goal, bar and done checks', async () => {
+  const b = parseBrief(['# Shop', 'Goal: Ship invoice export', 'Bar: MVP', 'Done when:', '- [x] export runs', '- [ ] totals match the ledger', 'Off-limits: prod DB'].join('\n'))
+  expect(b.goal).toBe('Ship invoice export')
+  expect(b.bar).toBe('mvp')
+  expect(b.done).toEqual([
+    { text: 'export runs', isDone: true },
+    { text: 'totals match the ledger', isDone: false },
+  ])
+  expect(parseBrief('').done).toEqual([])
+})
+
+test('leftovers in written text are counted', async () => {
+  const s = signalsIn('// TODO wire this\nconsole.log(x)\ntry { a() } catch (e) {}\n# FIXME later')
+  expect(s).toEqual({ todo: 2, debug: 1, emptyCatch: 1 })
+  expect(signalsIn('const total = sum(items)')).toEqual({ todo: 0, debug: 0, emptyCatch: 0 })
+})
+
+test('only source files make test results stale', async () => {
+  expect(isSource('src/app.ts')).toBe(true)
+  expect(isSource('README.md')).toBe(false)
+  expect(isSource('.stpx/brief.md')).toBe(false)
+})
+
+test('the current model is matched to a tier by family', async () => {
+  const [haiku, sonnet, opus, fable, mythos] = TIERS
+  expect(isOnTier('claude-opus-5-5', opus!)).toBe(true)
+  expect(isOnTier('claude-sonnet-5-5', fable!)).toBe(false)
+  expect(isOnTier('claude-mythos-5-2', mythos!)).toBe(true)
+  expect(isOnTier('claude-fable-5-2', sonnet!)).toBe(false)
+  expect(isOnTier('', haiku!)).toBe(false)
+})

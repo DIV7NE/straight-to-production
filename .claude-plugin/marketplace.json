@@ -1,0 +1,17 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "stpx",
+  "description": "Straight to production for Claude Code.",
+  "owner": {
+    "name": "DIV7NE",
+    "url": "https://github.com/DIV7NE"
+  },
+  "plugins": [
+    {
+      "name": "stpx",
+      "description": "Lean senior-engineer guidance for any kind of project, plus a live view of the goal and what has been verified.",
+      "source": "./",
+      "category": "productivity"
+    }
+  ]
+}

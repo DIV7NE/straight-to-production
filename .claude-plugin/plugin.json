@@ -1,0 +1,20 @@
+{
+  "name": "stpx",
+  "version": "0.1.0",
+  "description": "Straight to production: lean senior-engineer guidance for Claude Code on any kind of project, with a live view of the goal and what has been verified.",
+  "author": {
+    "name": "DIV7NE",
+    "url": "https://github.com/DIV7NE"
+  },
+  "repository": "https://github.com/DIV7NE/straight-to-production",
+  "license": "MIT",
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "mythos": {
+      "type": "boolean",
+      "title": "Mythos tier",
+      "description": "Let the router send security research and reverse engineering to claude-mythos-5-2. Needs Mythos access on your account; off, that work goes to Fable at max effort.",
+      "default": false
+    }
+  }
+}

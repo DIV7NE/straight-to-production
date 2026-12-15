@@ -1,0 +1,24 @@
+export type DoneItem = { text: string; isDone: boolean }
+export type Brief = { goal: string; bar: string; done: DoneItem[] }
+export type Signals = { todo: number; debug: number; emptyCatch: number }
+export type TaskStatus = 'pending' | 'in_progress' | 'completed'
+export type Task = { id?: string; text: string; status: TaskStatus }
+export type TestState = 'none' | 'pass' | 'fail' | 'stale'
+export type RouterMode = 'off' | 'suggest' | 'auto'
+export type RoutePick = { name: string; model: string; effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' }
+
+declare module 'claude-code' {
+  interface PluginState {
+    stpx: {
+      brief: Brief | null
+      tasks: Task[]
+      tests: TestState
+      signals: Signals
+      isAutopilot: boolean
+      isOwnership: boolean
+      isDetailed: boolean
+      router: RouterMode
+      pick: RoutePick | null
+    }
+  }
+}

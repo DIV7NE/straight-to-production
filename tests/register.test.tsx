@@ -1,0 +1,150 @@
+import { expect, test } from 'claude-code/testing'
+
+type On = Parameters<NonNullable<Parameters<typeof test>[2]>>[1]
+
+const BAND = {
+  plugin: 'stpx',
+  component: 'AbovePrompt',
+  props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 10, bodyColumns: 120, scroll: { offset: 0, bodyRows: 10 }, view: {} },
+} as const
+
+const BRIEF = ['# Shop', 'Goal: Ship invoice export', 'Bar: MVP', 'Done when:', '- [ ] totals match the ledger'].join('\n')
+
+/** A file the mod asks for, matched by its ending since the engine spells paths natively. */
+const find = (files: Record<string, string>, path: string) =>
+  Object.keys(files).find(k => path.replace(/\\/g, '/').endsWith(k))
+
+/** Stands in for the engine: a project at /proj whose `npm test` fails while `failing` is set. */
+function rig(on: On, files: Record<string, string>) {
+  const state = { failing: true }
+  on('session.start', async ($, e) => ({ cwd: e.cwd }) as never)
+  on('session.cwd', async () => ({ value: '/proj' }) as never)
+  on('fs.exists', async ($, e) => ({ value: find(files, (e as { path: string }).path) !== undefined }) as never)
+  on('fs.read', async ($, e) => {
+    const path = (e as { path: string }).path
+    return { value: /core\.md$/.test(path) ? 'core text' : (files[find(files, path) ?? ''] ?? '') } as never
+  })
+  on('ui.invalidate', async () => ({ value: undefined }) as never)
+  on('tool.call', async ($, e) => {
+    const command = (e as { command?: string }).command ?? ''
+    return { result: 'ok', isError: command.includes('test') && state.failing } as never
+  })
+  on('tool.check', async () => ({ decision: 'allow' }) as never)
+  on('ui.render', async ($, e) => {
+    const { Box } = $.ui.resolve(e)
+    return (<Box />) as never
+  })
+  return state
+}
+
+async function bandText($: Parameters<NonNullable<Parameters<typeof test>[2]>>[0], surface: 'terminal' | 'desktop') {
+  const ui = await $.ui.mount({ ...BAND, surface })
+  const texts = (await ui.find({ type: 'Box' }))?.text ?? ''
+  await ui.unmount()
+  return texts
+}
+
+for (const surface of ['terminal', 'desktop'] as const) {
+  test(`the band follows the brief and the test results (${surface})`, async ($, on) => {
+    const files: Record<string, string> = { '.stpx/brief.md': BRIEF }
+    const project = rig(on, files)
+    await $.session.start({ cwd: '/proj', surface, isInteractive: true })
+
+    expect(await bandText($, surface)).toContain('Ship invoice export')
+    expect(await bandText($, surface)).toContain('MVP')
+
+    await $.tool.call({ tool: 'Bash', command: 'npm test' })
+    expect(await bandText($, surface)).toContain('tests ✗')
+
+    project.failing = false
+    await $.tool.call({ tool: 'Bash', command: 'npm test' })
+    expect(await bandText($, surface)).toContain('tests ✓')
+
+    await $.tool.call({ tool: 'Edit', file_path: '/proj/src/app.ts', old_string: 'a', new_string: 'b // TODO later' })
+    const after = await bandText($, surface)
+    expect(after).toContain('tests ~')
+    expect(after).toContain('⚠ 1')
+  })
+}
+
+const LONG_PROMPT = 'Reverse the packer on this binary, find the license check and explain how it validates keys'
+
+function routerRig(on: On, toasts: string[]) {
+  rig(on, {})
+  on('store.get', async () => ({ value: 'auto' }) as never)
+  on('model.classify', async ($, e) => ({ value: (e as { labels: readonly string[] }).labels[4] }) as never)
+  on('ui.toast', async ($, e) => {
+    toasts.push((e as { text: string }).text)
+    return { value: undefined } as never
+  })
+  on('prompt.submit', async ($, e) => ({ text: (e as { text: string }).text }) as never)
+}
+
+test('frontier work goes to Mythos only when the setting allows it', { options: { mythos: true } }, async ($, on) => {
+  const toasts: string[] = []
+  routerRig(on, toasts)
+  await $.session.start({ cwd: '/proj', surface: 'terminal', isInteractive: true })
+  await $.prompt.submit({ text: LONG_PROMPT, origin: { kind: 'composer' }, wait: false })
+  expect(toasts).toEqual(['stpx: running this on mythos · max'])
+  expect(await bandText($, 'terminal')).toContain('router auto: mythos · max')
+})
+
+test('without Mythos access frontier work falls back to Fable, and a short follow-up keeps the pick', async ($, on) => {
+  const toasts: string[] = []
+  routerRig(on, toasts)
+  await $.session.start({ cwd: '/proj', surface: 'terminal', isInteractive: true })
+  await $.prompt.submit({ text: LONG_PROMPT, origin: { kind: 'composer' }, wait: false })
+  await $.prompt.submit({ text: 'ok, do it', origin: { kind: 'composer' }, wait: false })
+  expect(toasts).toEqual(['stpx: running this on fable · max'])
+})
+
+test('autopilot sends the agent back at most three times while checks are open', async ($, on) => {
+  rig(on, { '.stpx/brief.md': BRIEF })
+  on('classic.Stop', async () => ({}) as never)
+  on('prompt.submit', async ($, e) => ({ text: (e as { text: string }).text }) as never)
+  await $.session.start({ cwd: '/proj', surface: 'terminal', isInteractive: true })
+
+  const off = await $.classic.Stop({ stop_hook_active: false })
+  expect(off.block).toBeUndefined()
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  await ui.press({ key: 'autopilot' })
+  await ui.unmount()
+
+  const blocks: (string | undefined)[] = []
+  for (let i = 0; i < 4; i++) blocks.push((await $.classic.Stop({ stop_hook_active: i > 0 })).block)
+  expect(blocks.filter(Boolean).length).toBe(3)
+  expect(blocks[0]).toContain('totals match the ledger')
+
+  // A re-prompt the engine raises itself does not refill the budget; the person's next message does.
+  await $.prompt.submit({ text: 'continue', origin: { kind: 'task-notification' }, wait: false })
+  expect((await $.classic.Stop({ stop_hook_active: true })).block).toBeUndefined()
+  await $.prompt.submit({ text: 'keep going', origin: { kind: 'composer' }, wait: false })
+  expect((await $.classic.Stop({ stop_hook_active: false })).block).toBeDefined()
+})
+
+test('removing a TODO lowers the leftover count, and the desktop plan feeds the band', async ($, on) => {
+  rig(on, {})
+  await $.session.start({ cwd: '/proj', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'Edit', file_path: '/proj/a.ts', old_string: 'x', new_string: 'x // TODO one\n// TODO two' })
+  expect(await bandText($, 'terminal')).toContain('⚠ 2')
+  await $.tool.call({ tool: 'Edit', file_path: '/proj/a.ts', old_string: '// TODO two', new_string: '' })
+  expect(await bandText($, 'terminal')).toContain('⚠ 1')
+
+  await $.tool.call({
+    tool: 'mcp__ccd_turn__update_plan',
+    items: [
+      { content: 'Write parser', status: 'completed' },
+      { content: 'Add export', status: 'in_progress' },
+    ],
+  } as never)
+  expect(await bandText($, 'terminal')).toContain('1/2')
+})
+
+test('a destructive command asks the person first, in Bash and PowerShell', async ($, on) => {
+  rig(on, {})
+  await $.session.start({ cwd: '/proj', surface: 'terminal', isInteractive: true })
+  expect((await $.tool.check({ tool: 'Bash', input: { command: 'git push --force origin main' } })).decision).toBe('ask')
+  expect((await $.tool.check({ tool: 'PowerShell', input: { command: 'Remove-Item -Recurse -Force C:\\Users\\me' } })).decision).toBe('ask')
+  expect((await $.tool.check({ tool: 'Bash', input: { command: 'git status' } })).decision).toBe('allow')
+})

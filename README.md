@@ -1,0 +1,49 @@
+# stpx: straight to production
+
+A Claude Code plugin that gives the agent the habits of an experienced colleague on any kind of project, and shows you what it has actually verified. Software, games and mods, video, design, networks, data recovery, business research: the guidance is about how the work goes, so it applies to all of them.
+
+It is deliberately small. There are no mandatory brainstorm, plan or review phases. Three commands run when you call them, and a short set of always-on guidance replaces most of what people put in `CLAUDE.md`.
+
+## Install
+
+```
+/plugin marketplace add DIV7NE/straight-to-production
+/plugin install stpx@stpx
+```
+
+Requires a Claude Code release with plugin hooks modules (developed against 2.1.345).
+
+## What it does
+
+**Always on.** A short guidance section is added to the system prompt of every session: know the goal and the done check, look things up instead of guessing, reuse before writing, verify where the work really runs, report what is true. A few lines hold everywhere, each with its reason: a way back before irreversible changes, your yes before anything reaches other people, nothing unfinished presented as finished, no weakened checks, secrets kept out. Creative calls are left to the agent.
+
+**The project brief.** `.stpx/brief.md` holds the goal, production or MVP, the done checks, how to run and test the project, and what is off-limits. It is loaded into every session of the project, so a project-level `CLAUDE.md` becomes optional.
+
+**The band.** A row above the prompt shows the goal, production or MVP, task progress, done checks ticked, the last test result (`✓`, `✗`, or `~` when code changed since it passed), and a count of leftovers such as TODO markers, debug output and empty catch blocks in what the agent wrote. Its buttons toggle:
+
+- **autopilot**: for unattended runs. When the agent stops while done checks in the brief are still open, it is sent back with the open items named, up to three times, then stops and reports.
+- **ownership**: tells the agent to treat the project as its own and fix design problems at the root. This produces broader changes and more output, so it is off by default.
+- **router**: picks the model and effort for each prompt with one small-model call, from Haiku for trivial work up to Mythos for security research. `suggest` only tells you; `auto` switches.
+
+**The guard.** Commands that delete outside the project, force-push, hard-reset, format disks or drop database tables ask for your confirmation first, even when Bash is pre-approved.
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `/stpx:start [what you want]` | Asks only what the agent cannot look up (production or MVP, what done looks like), researches how this kind of thing is made today, suggests vetted skills or tools worth installing, and writes the brief. A request that is already clear goes straight to work. |
+| `/stpx:review [scope]` | An independent reviewer on a smaller model checks the change or output for bugs, security problems, unfinished work, weak tests and generic output. Findings are verified before anything is fixed; at most three rounds. |
+| `/stpx:ship [focus]` | Runs the done checks where the work actually runs, checks the tests can fail, scans for leftovers and secrets, runs one review, and reports what is verified and what is not. Commits only if you ask. |
+
+## Development
+
+```
+claude plugin validate .
+claude plugin test .
+```
+
+The guidance lives in `core.md`, the commands in `skills/`, shared checklists in `references/`, and the hooks module in `hooks/register.tsx` with its pure logic in `hooks/rules.ts`.
+
+## License
+
+MIT
