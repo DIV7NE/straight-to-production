@@ -288,3 +288,27 @@ test('a card sums every request of its agent and shows it finished once the engi
   expect(text).toContain('Done · 0 steps')
   expect(text).not.toContain('SubagentHandback')
 })
+
+test('auto mode keeps the model once the conversation is large, since a switch rebuilds the cache', async ($, on) => {
+  const toasts: string[] = []
+  rig(on, {})
+  on('store.get', async () => ({ value: 'auto' }) as never)
+  on('ui.toast', async ($, e) => {
+    toasts.push((e as { text: string }).text)
+    return { value: undefined } as never
+  })
+  on('prompt.submit', async ($, e) => ({ text: (e as { text: string }).text }) as never)
+  let tokens = 1_000
+  on('session.usage', async () => ({ value: { startedAt: 0, context: { window: 200000, tokens }, rateLimits: [] } }) as never)
+  let label = 1
+  on('model.classify', async ($, e) => ({ value: (e as { labels: readonly string[] }).labels[label] }) as never)
+  await $.session.start({ cwd: '/proj', surface: 'terminal', isInteractive: true })
+  await $.prompt.submit({ text: LONG_PROMPT, origin: { kind: 'composer' }, wait: false })
+  expect(await bandText($, 'terminal')).toContain('router auto: sonnet · medium')
+
+  tokens = 120_000
+  label = 3
+  await $.prompt.submit({ text: `${LONG_PROMPT} and redesign the whole module`, origin: { kind: 'composer' }, wait: false })
+  expect(await bandText($, 'terminal')).toContain('router auto: sonnet · medium')
+  expect(toasts.at(-1)).toContain('fable · high fits this task, but switching now would rebuild the cache')
+})

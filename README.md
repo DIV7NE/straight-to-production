@@ -19,11 +19,11 @@ Requires a Claude Code release with plugin hooks modules (developed against 2.1.
 
 **The project brief.** `.stpx/brief.md` holds the goal, production or MVP, the done checks, how to run and test the project, and what is off-limits. It is loaded into every session of the project, so a project-level `CLAUDE.md` becomes optional.
 
-**The band.** A row above the prompt shows the goal, production or MVP, task progress, done checks ticked, the last test result (`✓`, `✗`, or `~` when code changed since it passed), and a count of leftovers such as TODO markers, debug output and empty catch blocks in what the agent wrote. Its buttons toggle:
+**The band.** Above the prompt, a Claude-orange progress bar follows the task list the agent keeps (or the brief's done checks when there is none), with the step in progress beneath it. A row under it shows production or MVP, done checks ticked, the last test result (`✓`, `✗`, or `~` when code changed since it passed), and a count of leftovers such as TODO markers, debug output and empty catch blocks in what the agent wrote. Its buttons toggle:
 
 - **autopilot**: for unattended runs. When the agent stops while done checks in the brief are still open, it is sent back with the open items named, up to three times, then stops and reports.
 - **ownership**: tells the agent to treat the project as its own and fix design problems at the root. This produces broader changes and more output, so it is off by default.
-- **router**: picks the model and effort for each prompt with one small-model call, from Haiku for trivial work up to Mythos for security research. `suggest` only tells you; `auto` switches.
+- **router**: on each new task, two small-model calls pick the model and effort (Haiku for trivial work up to Fable for hard work) and whether autopilot or ownership fits. `suggest` only tells you, and only when your current model does not fit; `auto` switches. A change of model starts the prompt cache over, so once a conversation passes about 30k tokens of context, `auto` suggests instead of switching. Security research and reverse engineering go to Mythos only if you turn on the plugin's `mythos` setting, since it needs Mythos access; otherwise they go to Fable at max effort.
 
 **The agents panel.** A side pane opens with the first subagent of a chat: a card per subagent with its task, model and effort, tokens, time, last steps and a progress bar, under totals for chat cost, subagent tokens and time. The band's `agents` button reopens it.
 
@@ -44,7 +44,7 @@ claude plugin validate .
 claude plugin test .
 ```
 
-The guidance lives in `core.md`, the commands in `skills/`, shared checklists in `references/`, and the hooks module in `hooks/register.tsx` with its pure logic in `hooks/rules.ts`.
+The guidance lives in `core.md`, the commands in `skills/`, shared checklists in `references/`, and the hooks module in `hooks/register.tsx`, with its pure logic in `hooks/rules.ts` and its drawings in `hooks/bar.ts` and `hooks/art.ts`.
 
 ## License
 

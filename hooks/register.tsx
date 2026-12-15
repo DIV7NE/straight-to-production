@@ -41,6 +41,7 @@ const BRIEF_PATH = /(^|[\\/])\.stpx[\\/]brief\.md$/
 const EDIT_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit'])
 const SHELL_TOOLS = ['Bash', 'PowerShell'] as const
 const MAX_CONTINUES = 3
+const SWITCH_LIMIT = 30_000
 
 // Anthropic's guidance for unattended runs (Fable 5.2, Opus 5.5): name the stop patterns, give a check.
 const AUTOPILOT =
@@ -208,10 +209,17 @@ export const register: Register = (on, options) => {
       const tier = found?.name === 'mythos · max' && !hasMythos ? { ...found, name: 'fable · max', model: 'fable' } : found
       if (tier) {
         const chosen = { name: tier.name, model: tier.model, ...(tier.effort ? { effort: tier.effort } : {}) }
-        await update($, pick, () => chosen)
-        if (mode === 'auto') {
+        // A switch of model starts the prompt cache over (measured: 0 tokens read, the whole context written
+        // again), so once a conversation is large a switch can cost more than the cheaper model saves.
+        const contextTokens = (await $.session.usage().catch(() => null))?.context.tokens ?? 0
+        const isSwitchCheap = previous === null || previous.name === tier.name || contextTokens < SWITCH_LIMIT
+        if (mode === 'auto' && isSwitchCheap) {
+          await update($, pick, () => chosen)
           if (previous?.name !== tier.name) $.ui.toast(`stpx: running this on ${tier.name}`)
+        } else if (mode === 'auto') {
+          $.ui.toast(`stpx: ${tier.name} fits this task, but switching now would rebuild the cache; /model to switch anyway`)
         } else if (currentModel && !isOnTier(currentModel, tier)) {
+          await update($, pick, () => chosen)
           $.ui.toast(`stpx: you are on ${currentModel}; ${tier.name} fits this task better (/model to switch)`)
         }
       }
