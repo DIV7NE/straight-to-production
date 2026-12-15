@@ -17,6 +17,7 @@ declare module 'claude-code' {
       isAutopilot: boolean
       isOwnership: boolean
       isDetailed: boolean
+      isBarHidden: boolean
       router: RouterMode
       pick: RoutePick | null
     }

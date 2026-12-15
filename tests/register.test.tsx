@@ -39,7 +39,9 @@ function rig(on: On, files: Record<string, string>) {
 
 async function bandText($: Parameters<NonNullable<Parameters<typeof test>[2]>>[0], surface: 'terminal' | 'desktop') {
   const ui = await $.ui.mount({ ...BAND, surface })
-  const texts = (await ui.find({ type: 'Box' }))?.text ?? ''
+  const box = (await ui.find({ type: 'Box' }))?.text ?? ''
+  const svg = (await ui.find({ type: 'Svg' })) as { props?: { alt?: string } } | undefined
+  const texts = `${box} ${svg?.props?.alt ?? ''}`
   await ui.unmount()
   return texts
 }
@@ -123,23 +125,42 @@ test('autopilot sends the agent back at most three times while checks are open',
   expect((await $.classic.Stop({ stop_hook_active: false })).block).toBeDefined()
 })
 
-test('removing a TODO lowers the leftover count, and the desktop plan feeds the band', async ($, on) => {
+test('removing a TODO lowers the leftover count', async ($, on) => {
   rig(on, {})
   await $.session.start({ cwd: '/proj', surface: 'terminal', isInteractive: true })
   await $.tool.call({ tool: 'Edit', file_path: '/proj/a.ts', old_string: 'x', new_string: 'x // TODO one\n// TODO two' })
   expect(await bandText($, 'terminal')).toContain('⚠ 2')
   await $.tool.call({ tool: 'Edit', file_path: '/proj/a.ts', old_string: '// TODO two', new_string: '' })
   expect(await bandText($, 'terminal')).toContain('⚠ 1')
-
-  await $.tool.call({
-    tool: 'mcp__ccd_turn__update_plan',
-    items: [
-      { content: 'Write parser', status: 'completed' },
-      { content: 'Add export', status: 'in_progress' },
-    ],
-  } as never)
-  expect(await bandText($, 'terminal')).toContain('1/2')
 })
+
+for (const surface of ['terminal', 'desktop'] as const) {
+  test(`a planner's list in the model's response draws the progress bar (${surface})`, async ($, on) => {
+    rig(on, {})
+    // The list is read from the response, wherever the tool call itself is answered.
+    on('turn.step', async function* () {
+      return {
+        turnId: 't1',
+        index: 0,
+        answer: '',
+        stopReason: 'tool_use',
+        usage: null,
+        toolUses: [
+          {
+            name: 'mcp__helper-desk__plan',
+            input: { steps: [{ text: 'Write parser', status: 'completed' }, { text: 'Add export', status: 'in_progress' }] },
+          },
+        ],
+      } as never
+    })
+    await $.session.start({ cwd: '/proj', surface, isInteractive: true })
+    const step = $.turn.step({ turnId: 't1', index: 0, model: 'sonnet', messageCount: 1 })
+    for await (const _ of step) void _
+    const band = await bandText($, surface)
+    expect(band).toContain('1/2')
+    expect(band).toContain('Now: Add export')
+  })
+}
 
 test('a destructive command asks the person first, in Bash and PowerShell', async ($, on) => {
   rig(on, {})
@@ -182,4 +203,17 @@ test('in suggest mode the decider only suggests', async ($, on) => {
   await $.prompt.submit({ text: AWAY, origin: { kind: 'composer' }, wait: false })
   expect(toasts).toContain('stpx suggests autopilot on for this task (buttons above the prompt)')
   expect(await bandText($, 'terminal')).toContain('autopilot off')
+})
+
+test('the ✕ hides the bar until the task list changes', async ($, on) => {
+  rig(on, {})
+  await $.session.start({ cwd: '/proj', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'TaskCreate', subject: 'Write parser' } as never)
+  expect(await bandText($, 'terminal')).toContain('0/1')
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  await ui.press({ key: 'hide-bar' })
+  await ui.unmount()
+  expect(await bandText($, 'terminal')).not.toContain('0/1')
+  await $.tool.call({ tool: 'TaskCreate', subject: 'Add export' } as never)
+  expect(await bandText($, 'terminal')).toContain('0/2')
 })

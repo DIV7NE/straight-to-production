@@ -4,6 +4,7 @@ import type { EngineInterface, Register } from 'claude-code'
 import type { RouterMode, Signals, Task, TaskStatus, TestState } from '../types'
 import { MODE_SETS, TIERS, isOnTier, isSource, isTestCommand, modeSetFor, parseBrief, riskOf, signalsIn, tierFor } from './rules'
 import type { ModeSet } from './rules'
+import { BAR_COLORS, BAR_H, barCells, barSvg } from './bar'
 
 const brief = atom({ plugin: 'stpx', key: 'brief' } as const, null)
 const tasks = atom({ plugin: 'stpx', key: 'tasks' } as const, [])
@@ -12,6 +13,14 @@ const signals = atom({ plugin: 'stpx', key: 'signals' } as const, { todo: 0, deb
 const isAutopilot = atom({ plugin: 'stpx', key: 'isAutopilot' } as const, false)
 const isOwnership = atom({ plugin: 'stpx', key: 'isOwnership' } as const, false)
 const isDetailed = atom({ plugin: 'stpx', key: 'isDetailed' } as const, false)
+const isBarHidden = atom({ plugin: 'stpx', key: 'isBarHidden' } as const, false)
+
+/** Replaces the task list; a list that changed brings a dismissed bar back. */
+async function setTasks($: EngineInterface, change: (list: Task[]) => Task[]) {
+  const before = JSON.stringify(await read($, tasks))
+  await update($, tasks, change)
+  if (JSON.stringify(await read($, tasks)) !== before) await update($, isBarHidden, () => false)
+}
 const router = atom({ plugin: 'stpx', key: 'router' } as const, 'off')
 const pick = atom({ plugin: 'stpx', key: 'pick' } as const, null)
 const NEXT_MODE: Record<RouterMode, RouterMode> = { off: 'suggest', suggest: 'auto', auto: 'off' }
@@ -58,18 +67,18 @@ async function mirrorTask($: EngineInterface, tool: string, args: Record<string,
     const next: Task[] = todos
       .filter(t => typeof t?.content === 'string')
       .map(t => ({ text: String(t.content), status: isStatus(t.status) ? t.status : 'pending' }))
-    await update($, tasks, () => next)
+    await setTasks($, () => next)
     return
   }
   if (tool === 'TaskCreate' && typeof args.subject === 'string') {
     const id = (result as { task?: { id?: unknown } } | undefined)?.task?.id
     const task: Task = { text: args.subject, status: 'pending', ...(typeof id === 'string' ? { id } : {}) }
-    await update($, tasks, list => [...list, task])
+    await setTasks($, list => [...list, task])
     return
   }
   if (tool === 'TaskUpdate' && typeof args.taskId === 'string') {
     const id = args.taskId
-    await update($, tasks, list =>
+    await setTasks($, list =>
       args.status === 'deleted'
         ? list.filter(t => t.id !== id)
         : list.map(t =>
@@ -103,7 +112,7 @@ async function mirrorPlan($: EngineInterface, args: Record<string, unknown>) {
   const next: Task[] = rows
     .map(x => ({ text: String(x.text ?? x.content ?? ''), status: isStatus(x.status) ? x.status : ('pending' as const) }))
     .filter(t => t.text)
-  await update($, tasks, () => next)
+  await setTasks($, () => next)
 }
 
 /** Auto switches autopilot and ownership to the decided set; suggest only names a difference. */
@@ -199,11 +208,20 @@ export const register: Register = (on, options) => {
   }).catch(($, e, next) => next(e))
 
   // Auto routing rewrites the main loop's requests only; helper agents keep the model they were given.
+  // It also reads the plan from each response's tool calls: a planner such as helper-desk answers its own
+  // tool before the call reaches this plugin's tool.call hook, but every call passes through here.
   on('turn.step', async function* ($, e, next) {
     if (!e.agentId) currentModel = e.model
     const chosen = e.agentId ? null : (await read($, router)) === 'auto' ? await read($, pick) : null
-    if (!chosen) return yield* next(e)
-    return yield* next({ ...e, model: chosen.model, ...(chosen.effort ? { effort: chosen.effort } : {}) })
+    const r = yield* next(chosen ? { ...e, model: chosen.model, ...(chosen.effort ? { effort: chosen.effort } : {}) } : e)
+    if (!e.agentId) {
+      for (const use of r.toolUses) {
+        const input = (use.input ?? {}) as Record<string, unknown>
+        if (PLANNERS.test(use.name)) await mirrorPlan($, input)
+        else if (use.name === 'TodoWrite') await mirrorTask($, 'TodoWrite', input, undefined)
+      }
+    }
+    return r
   })
 
   for (const tool of SHELL_TOOLS) {
@@ -231,10 +249,8 @@ export const register: Register = (on, options) => {
     } else if ((e.tool === 'Bash' || e.tool === 'PowerShell') && typeof args.command === 'string' && isTestCommand(args.command)) {
       const state: TestState = r.isError ? 'fail' : 'pass'
       await update($, tests, () => state)
-    } else if (e.tool === 'TodoWrite' || e.tool === 'TaskCreate' || e.tool === 'TaskUpdate') {
+    } else if (e.tool === 'TaskCreate' || e.tool === 'TaskUpdate') {
       if (!r.isError) await mirrorTask($, e.tool, args, r.result)
-    } else if (PLANNERS.test(e.tool) && !r.isError) {
-      await mirrorPlan($, args)
     }
     return r
   }).catch(($, e, next) => next(e))
@@ -263,7 +279,6 @@ export const register: Register = (on, options) => {
 
     const b = await read($, brief)
     const list = await read($, tasks)
-
     const t = await read($, tests)
     const s = await read($, signals)
     const autopilot = await read($, isAutopilot)
@@ -271,26 +286,72 @@ export const register: Register = (on, options) => {
     const detailed = await read($, isDetailed)
     const mode = await read($, router)
     const chosen = await read($, pick)
-    const { Box, Button, Progress, Text } = $.ui.resolve(e)
-    const routeLabel = mode === 'off' ? 'router off' : `router ${mode}${chosen ? `: ${chosen.name}` : ''}`
+    const els = $.ui.resolve(e)
+    const { Box, Button, Text } = els
+    const cols = e.props.bodyColumns > 0 ? Math.floor(e.props.bodyColumns) : 100
 
-    const done = list.filter(x => x.status === 'completed').length
-    const now = list.find(x => x.status === 'in_progress')
     const checks = b?.done ?? []
     const checked = checks.filter(c => c.isDone).length
-    const testMark = { none: ['◌', 'gray'], pass: ['✓', 'green'], fail: ['✗', 'red'], stale: ['~', 'yellow'] }[t] as [string, string]
-    const flags = signalCount(s)
-    const bar = b?.bar === 'production' || b?.bar === 'prod' ? 'PROD' : b?.bar === 'mvp' ? 'MVP' : ''
+    const done = list.filter(x => x.status === 'completed').length
+    const now = list.find(x => x.status === 'in_progress')
+    const upNext = list.find(x => x.status === 'pending')
+    // The bar follows the task list while there is one, and the brief's done checks otherwise.
+    const isTasks = list.length > 0
+    const total = isTasks ? list.length : checks.length
+    const count = isTasks ? done : checked
+    const title = b?.goal || 'stpx'
+    const line = now ? `Now: ${now.text}` : isTasks && done === total ? 'All steps done' : upNext ? `Next: ${upNext.text}` : ''
 
-    const row = (
-      <Box flexDirection="row" columnGap={2}>
-        <Text bold color="magenta">stpx</Text>
-        {bar ? <Text bold color={bar === 'PROD' ? 'red' : 'yellow'}>{bar}</Text> : null}
-        {b?.goal ? <Text wrap="truncate-end">{clip(b.goal, 60)}</Text> : <Text dimColor>/stpx:start sets a goal</Text>}
-        {list.length > 0 ? <Progress label="Tasks" value={done} max={list.length} valueText={`${done}/${list.length}`} color="magenta" /> : null}
-        {checks.length > 0 ? <Text color={checked === checks.length ? 'green' : undefined}>done {checked}/{checks.length}</Text> : null}
-        <Text color={testMark[1]}>tests {testMark[0]}</Text>
-        {flags > 0 ? <Text color="yellow">⚠ {flags}</Text> : null}
+    const hideBar = <Button key="hide-bar" label="✕" plain dimColor onPress={() => update($, isBarHidden, () => true)} />
+    const showBar = total > 0 && !(await read($, isBarHidden))
+    let bar: unknown = null
+    if (showBar && e.surface !== 'terminal' && 'Svg' in els) {
+      const { Svg } = els
+      const px = Math.max(180, Math.min(1600, cols * 8 - 40))
+      const label = isTasks ? 'Tasks' : 'Done'
+      bar = (
+        <Box key="bar" flexDirection="row" alignItems="center" gap={1}>
+          <Svg source={barSvg({ title, label, done: count, total, isLive: Boolean(now) }, px)} alt={`${title}: ${label} ${count}/${total}`} width={px} height={BAR_H} />
+          {hideBar}
+        </Box>
+      )
+    } else if (showBar) {
+      const titleW = Math.max(6, Math.min(28, title.length, Math.floor(cols / 3)))
+      const tail = `${count}/${total} ${Math.round((count / total) * 100)}%`
+      const c = barCells(count, total, Boolean(now), Math.max(6, cols - titleW - tail.length - 6))
+      bar = (
+        <Box key="bar" flexDirection="row" gap={1}>
+          <Text color={BAR_COLORS.DEEP}>●</Text>
+          <Text bold wrap="truncate-end">{clip(title, titleW)}</Text>
+          <Text>
+            <Text color={BAR_COLORS.MID}>{'█'.repeat(c.fill)}</Text>
+            <Text color={BAR_COLORS.LIGHT}>{'▓'.repeat(c.live)}</Text>
+            <Text dimColor>{'░'.repeat(c.empty)}</Text>
+          </Text>
+          <Text bold color={BAR_COLORS.MID}>{tail}</Text>
+          {hideBar}
+        </Box>
+      )
+    }
+
+    const testMark = { none: ['tests ◌', 'gray'], pass: ['tests ✓', 'green'], fail: ['tests ✗', 'red'], stale: ['tests ~', 'yellow'] }[t] as [string, string]
+    const flags = signalCount(s)
+    const tier = b?.bar === 'production' || b?.bar === 'prod' ? 'PROD' : b?.bar === 'mvp' ? 'MVP' : ''
+    const routeLabel = mode === 'off' ? 'router off' : `router ${mode}${chosen ? `: ${chosen.name}` : ''}`
+    const chip = (key: string, text: string, color?: string) => (
+      <Box key={key} flexShrink={0}>
+        <Text color={color}>{text}</Text>
+      </Box>
+    )
+
+    const status = (
+      <Box key="status" flexDirection="row" flexWrap="wrap" columnGap={2}>
+        {chip('name', 'stpx', BAR_COLORS.MID)}
+        {tier ? chip('tier', tier, tier === 'PROD' ? 'red' : 'yellow') : null}
+        {b ? null : chip('hint', '/stpx:start sets a goal', 'gray')}
+        {isTasks && checks.length > 0 ? chip('checks', `done ${checked}/${checks.length}`, checked === checks.length ? 'green' : undefined) : null}
+        {chip('tests', testMark[0], testMark[1])}
+        {flags > 0 ? chip('flags', `⚠ ${flags} leftovers`, 'yellow') : null}
         <Button key="autopilot" plain label={autopilot ? 'autopilot on' : 'autopilot off'} onPress={() => update($, isAutopilot, v => !v)} />
         <Button key="ownership" plain label={ownership ? 'ownership on' : 'ownership off'} onPress={() => update($, isOwnership, v => !v)} />
         <Button
@@ -308,24 +369,25 @@ export const register: Register = (on, options) => {
     )
 
     const details = detailed ? (
-      <Box flexDirection="column">
-        {now ? <Text dimColor>Now: {clip(now.text, 80)}</Text> : null}
-        {checks.map(c => (
-          <Text color={c.isDone ? 'green' : undefined}>{c.isDone ? '✓' : '○'} {clip(c.text, 90)}</Text>
-        ))}
-        {flags > 0 ? (
-          <Text color="yellow">
-            signals: {s.todo} TODO/placeholder, {s.debug} debug output, {s.emptyCatch} empty catch
+      <Box key="details" flexDirection="column">
+        {checks.map((c, i) => (
+          <Text key={`c${i}`} color={c.isDone ? 'green' : undefined}>
+            {`${c.isDone ? '✓' : '○'} ${clip(c.text, 90)}`}
           </Text>
-        ) : null}
+        ))}
+        {flags > 0 ? <Text color="yellow">{`leftovers: ${s.todo} TODO or placeholder, ${s.debug} debug output, ${s.emptyCatch} empty catch`}</Text> : null}
       </Box>
     ) : null
 
     return (
       <Box flexDirection="column">
         {drawn}
-        {row}
-        {details}
+        <Box key="stpx" flexDirection="column">
+          {bar as never}
+          {line ? <Text key="line" dimColor wrap="truncate-end">{clip(line, cols)}</Text> : null}
+          {status}
+          {details}
+        </Box>
       </Box>
     )
   }).catch(($, e, next) => next(e))
