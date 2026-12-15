@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { TIERS, shortenOutput, describeStep, formatDuration, formatTokens, isOnTier, isPlumbing, prettyModel, isSource, isTestCommand, parseBrief, riskOf, signalsIn } from '../hooks/rules'
+import { TIERS, describeStep, formatDuration, formatTokens, isOnTier, isPlumbing, prettyModel, isSource, isTestCommand, parseBrief, riskOf, signalsIn } from '../hooks/rules'
 
 test('destructive commands that reach outside the project are flagged', async () => {
   for (const command of [
@@ -97,19 +97,4 @@ test('tokens and durations are formatted for the panel', async () => {
   expect(formatTokens(12_400)).toBe('12k')
   expect(formatDuration(577_000)).toBe('9:37')
   expect(formatDuration(3_725_000)).toBe('1:02:05')
-})
-
-test('long command output is shortened without changing what it says', async () => {
-  expect(shortenOutput('\x1b[32mok\x1b[0m 3 passed')).toBe('ok 3 passed')
-  expect(shortenOutput('10%\r50%\r100% done')).toBe('100% done')
-  const warn = 'warning: deprecated API used in module loader'
-  expect(shortenOutput([...Array(10).fill(warn), 'end'].join('\n'))).toBe(`${warn}\n[stpx: the line above repeats 9 more times]\nend`)
-  expect(shortenOutput('a\na\na')).toBe('a\na\na')
-  const big = Array.from({ length: 1000 }, (_, i) => `line ${i}`).join('\n')
-  const short = shortenOutput(big)
-  expect(short.split('\n').length).toBe(241)
-  expect(short).toContain('line 0')
-  expect(short).toContain('line 999')
-  expect(short).toContain('760 lines cut from the middle')
-  expect(shortenOutput('plain short output')).toBe('plain short output')
 })

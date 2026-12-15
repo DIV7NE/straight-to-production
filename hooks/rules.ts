@@ -157,36 +157,3 @@ export function prettyModel(id: string): string {
 
 /** Tools a subagent calls to hand its result back; plumbing, not a step worth showing. */
 export const isPlumbing = (tool: string) => /SubagentHandback|StructuredOutput/.test(tool)
-
-const ANSI = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*(\x07|\x1b\\)/g
-const KEEP_HEAD = 120
-const KEEP_TAIL = 120
-
-/**
- * Shortens command output without changing what it says: colour codes go, a progress bar keeps its
- * last frame, runs of identical lines collapse, and a huge middle is cut with a note saying so.
- * Returns the text unchanged when there is nothing to remove.
- */
-export function shortenOutput(text: string): string {
-  if (!text) return text
-  const lines = text
-    .replace(ANSI, '')
-    .split('\n')
-    .map(l => (l.includes('\r') ? (l.split('\r').filter(Boolean).pop() ?? '') : l))
-  const out: string[] = []
-  for (let i = 0; i < lines.length; ) {
-    let j = i
-    while (j + 1 < lines.length && lines[j + 1] === lines[i]) j++
-    const run = j - i + 1
-    out.push(lines[i]!)
-    if (run > 2) out.push(`[stpx: the line above repeats ${run - 1} more times]`)
-    else if (run === 2) out.push(lines[i]!)
-    i = j + 1
-  }
-  if (out.length > KEEP_HEAD + KEEP_TAIL + 20) {
-    const cut = out.length - KEEP_HEAD - KEEP_TAIL
-    out.splice(KEEP_HEAD, cut, `[stpx: ${cut} lines cut from the middle; rerun with a filter such as grep or tail to see them]`)
-  }
-  const result = out.join('\n')
-  return result.length < text.length ? result : text
-}

@@ -288,21 +288,3 @@ test('a card sums every request of its agent and shows it finished once the engi
   expect(text).toContain('Done · 0 steps')
   expect(text).not.toContain('SubagentHandback')
 })
-
-test('shell output reaches the model shortened, and the band shows real context use and cost', async ($, on) => {
-  const noisy = ['\x1b[33mwarning: deprecated API used in module loader\x1b[0m', ...Array(30).fill('warning: deprecated API used in module loader'), 'done'].join('\n')
-  on('session.start', async ($, e) => ({ cwd: e.cwd }) as never)
-  on('session.cwd', async () => ({ value: '/proj' }) as never)
-  on('fs.exists', async () => ({ value: false }) as never)
-  on('fs.read', async () => ({ value: 'core text' }) as never)
-  on('session.usage', async () => ({ value: { startedAt: 0, context: { window: 200000, percent: 64.4 }, rateLimits: [], cost: { usd: 3.5 } } }) as never)
-  on('tool.call', async () => ({ result: { stdout: noisy, stderr: '' }, isError: false }) as never)
-  on('ui.render', async ($, e) => {
-    const { Box } = $.ui.resolve(e)
-    return (<Box />) as never
-  })
-  await $.session.start({ cwd: '/proj', surface: 'terminal', isInteractive: true })
-  const r = (await $.tool.call({ tool: 'Bash', command: 'npm test' } as never)) as { result: { stdout: string } }
-  expect(r.result.stdout).toBe('warning: deprecated API used in module loader\n[stpx: the line above repeats 30 more times]\ndone')
-  expect(await bandText($, 'terminal')).toContain('context 64% · $3.50')
-})
