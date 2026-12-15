@@ -148,3 +148,38 @@ test('a destructive command asks the person first, in Bash and PowerShell', asyn
   expect((await $.tool.check({ tool: 'PowerShell', input: { command: 'Remove-Item -Recurse -Force C:\\Users\\me' } })).decision).toBe('ask')
   expect((await $.tool.check({ tool: 'Bash', input: { command: 'git status' } })).decision).toBe('allow')
 })
+
+function deciderRig(on: On, toasts: string[], mode: 'suggest' | 'auto') {
+  rig(on, {})
+  on('store.get', async () => ({ value: mode }) as never)
+  // The second label of each list: routine work, unattended.
+  on('model.classify', async ($, e) => {
+    const labels = (e as { labels: readonly string[] }).labels
+    return { value: labels[1] } as never
+  })
+  on('ui.toast', async ($, e) => {
+    toasts.push((e as { text: string }).text)
+    return { value: undefined } as never
+  })
+  on('prompt.submit', async ($, e) => ({ text: (e as { text: string }).text }) as never)
+}
+
+const AWAY = "I'm heading out for the afternoon, finish the whole CSV exporter and its tests while I'm gone"
+
+test('in auto mode the decider turns autopilot on for unattended work', async ($, on) => {
+  const toasts: string[] = []
+  deciderRig(on, toasts, 'auto')
+  await $.session.start({ cwd: '/proj', surface: 'terminal', isInteractive: true })
+  await $.prompt.submit({ text: AWAY, origin: { kind: 'composer' }, wait: false })
+  expect(toasts).toContain('stpx: autopilot on for this task')
+  expect(await bandText($, 'terminal')).toContain('autopilot on')
+})
+
+test('in suggest mode the decider only suggests', async ($, on) => {
+  const toasts: string[] = []
+  deciderRig(on, toasts, 'suggest')
+  await $.session.start({ cwd: '/proj', surface: 'terminal', isInteractive: true })
+  await $.prompt.submit({ text: AWAY, origin: { kind: 'composer' }, wait: false })
+  expect(toasts).toContain('stpx suggests autopilot on for this task (buttons above the prompt)')
+  expect(await bandText($, 'terminal')).toContain('autopilot off')
+})

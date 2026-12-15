@@ -89,3 +89,17 @@ export function isOnTier(current: string, tier: Tier): boolean {
   const family = tier.model.startsWith('claude-') ? tier.model.split('-')[1]! : tier.model
   return current.toLowerCase().includes(family)
 }
+
+export type ModeSet = { label: string; isAutopilot: boolean; isOwnership: boolean }
+
+// Read by the classifier: autopilot fits work the person leaves running; ownership fits work that wants redesign.
+export const MODE_SETS: readonly ModeSet[] = [
+  { label: 'interactive: the person is present and wants a scoped change', isAutopilot: false, isOwnership: false },
+  { label: 'unattended: the person will be away, or the work is long and fully specified', isAutopilot: true, isOwnership: false },
+  { label: 'redesign: a fresh project, a rewrite or a refactor where reshaping existing code is wanted', isAutopilot: false, isOwnership: true },
+  { label: 'unattended redesign: a fresh project or large refactor left to run while the person is away', isAutopilot: true, isOwnership: true },
+]
+
+export function modeSetFor(label: string | undefined): ModeSet | undefined {
+  return MODE_SETS.find(m => m.label === label)
+}

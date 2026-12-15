@@ -2,7 +2,8 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
 import type { RouterMode, Signals, Task, TaskStatus, TestState } from '../types'
-import { TIERS, isOnTier, isSource, isTestCommand, parseBrief, riskOf, signalsIn, tierFor } from './rules'
+import { MODE_SETS, TIERS, isOnTier, isSource, isTestCommand, modeSetFor, parseBrief, riskOf, signalsIn, tierFor } from './rules'
+import type { ModeSet } from './rules'
 
 const brief = atom({ plugin: 'stpx', key: 'brief' } as const, null)
 const tasks = atom({ plugin: 'stpx', key: 'tasks' } as const, [])
@@ -105,7 +106,25 @@ async function mirrorPlan($: EngineInterface, args: Record<string, unknown>) {
   await update($, tasks, () => next)
 }
 
-const PLANNERS = /^mcp__(helper-desk__plan|ccd_turn__update_plan)$/
+/** Auto switches autopilot and ownership to the decided set; suggest only names a difference. */
+async function applyModes($: EngineInterface, mode: RouterMode, set: ModeSet | undefined) {
+  if (!set) return
+  const now = { autopilot: await read($, isAutopilot), ownership: await read($, isOwnership) }
+  const changes = [
+    now.autopilot !== set.isAutopilot ? `autopilot ${set.isAutopilot ? 'on' : 'off'}` : '',
+    now.ownership !== set.isOwnership ? `ownership ${set.isOwnership ? 'on' : 'off'}` : '',
+  ].filter(Boolean)
+  if (changes.length === 0) return
+  if (mode === 'auto') {
+    await update($, isAutopilot, () => set.isAutopilot)
+    await update($, isOwnership, () => set.isOwnership)
+    $.ui.toast(`stpx: ${changes.join(', ')} for this task`)
+  } else {
+    $.ui.toast(`stpx suggests ${changes.join(', ')} for this task (buttons above the prompt)`)
+  }
+}
+
+const PLANNERS =/^mcp__(helper-desk__plan|ccd_turn__update_plan)$/
 const HUMAN_ORIGINS = new Set(['composer', 'bridge', 'sdk', 'channel'])
 
 const signalCount = (s: Signals) => s.todo + s.debug + s.emptyCatch
@@ -156,10 +175,15 @@ export const register: Register = (on, options) => {
     // A short follow-up ("ok, do it") belongs to the task already routed, so it keeps that pick.
     const isFollowUp = previous !== null && e.text.trim().length < 80
     if (mode !== 'off' && isFromPerson && !e.isMeta && e.text.trim() && !isFollowUp) {
-      // One small-model call per prompt; a failed call keeps the previous pick.
+      // Two small-model calls per new task, sent together; a failed call keeps what was there.
       const goal = (await read($, brief))?.goal
       const task = `Task: ${clip(e.text, 2000)}${goal ? `\nProject goal: ${goal}` : ''}`
-      const found = tierFor(await $.model.classify(task, TIERS.map(t => t.label), { model: 'haiku' }))
+      const [tierLabel, modeLabel] = await Promise.all([
+        $.model.classify(task, TIERS.map(t => t.label), { model: 'haiku' }).catch(() => undefined),
+        $.model.classify(task, MODE_SETS.map(m => m.label), { model: 'haiku' }).catch(() => undefined),
+      ])
+      await applyModes($, mode, modeSetFor(modeLabel))
+      const found = tierFor(tierLabel)
       const tier = found?.name === 'mythos · max' && !hasMythos ? { ...found, name: 'fable · max', model: 'fable' } : found
       if (tier) {
         const chosen = { name: tier.name, model: tier.model, ...(tier.effort ? { effort: tier.effort } : {}) }
