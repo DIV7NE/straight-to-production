@@ -104,7 +104,7 @@ export function modeSetFor(label: string | undefined): ModeSet | undefined {
   return MODE_SETS.find(m => m.label === label)
 }
 
-const base = (p: unknown) => (typeof p === 'string' ? (p.split(/[\\/]/).pop() ?? p) : '')
+const base = (p: unknown) => (typeof p === 'string' ? p.split(/[\\/]/).filter(Boolean).slice(-2).join('/') : '')
 const short = (s: unknown, n: number) => {
   const t = typeof s === 'string' ? s.replace(/\s+/g, ' ').trim() : ''
   return t.length > n ? `${t.slice(0, n - 1)}…` : t
@@ -148,3 +148,12 @@ export function formatDuration(ms: number): string {
   const sec = String(s % 60).padStart(2, '0')
   return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${sec}` : `${m}:${sec}`
 }
+
+/** `claude-haiku-5-5` reads as `Haiku 5.5`; any other id is shown as given. */
+export function prettyModel(id: string): string {
+  const m = id.match(/^claude-([a-z]+)-(\d+)-(\d+)/)
+  return m ? `${m[1]![0]!.toUpperCase()}${m[1]!.slice(1)} ${m[2]}.${m[3]}` : id
+}
+
+/** Tools a subagent calls to hand its result back; plumbing, not a step worth showing. */
+export const isPlumbing = (tool: string) => /SubagentHandback|StructuredOutput/.test(tool)

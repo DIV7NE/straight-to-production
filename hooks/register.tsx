@@ -2,9 +2,10 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
 import type { AgentCard, RouterMode, Signals, Task, TaskStatus, TestState } from '../types'
-import { MODE_SETS, TIERS, describeStep, formatDuration, formatTokens, isOnTier, isSource, isTestCommand, modeSetFor, parseBrief, riskOf, signalsIn, tierFor } from './rules'
+import { MODE_SETS, TIERS, describeStep, formatDuration, formatTokens, isOnTier, isPlumbing, prettyModel, isSource, isTestCommand, modeSetFor, parseBrief, riskOf, signalsIn, tierFor } from './rules'
 import type { ModeSet } from './rules'
 import { BAR_COLORS, BAR_H, barCells, barSvg } from './bar'
+import { CARD_BAR, CRITTER_H, CRITTER_W, cardBarSvg, critterSvg } from './art'
 
 const brief = atom({ plugin: 'stpx', key: 'brief' } as const, null)
 const tasks = atom({ plugin: 'stpx', key: 'tasks' } as const, [])
@@ -247,7 +248,7 @@ export const register: Register = (on, options) => {
     const r = await next(e)
     const args = e as unknown as Record<string, unknown>
     if (e.agentId) {
-      if (r.deny === undefined) await noteStep($, e.agentId, describeStep(e.tool, args))
+      if (r.deny === undefined && !isPlumbing(e.tool)) await noteStep($, e.agentId, describeStep(e.tool, args))
       return r
     }
     if (r.deny !== undefined) return r
@@ -323,17 +324,30 @@ export const register: Register = (on, options) => {
   }).catch(($, e, next) => next(e))
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const { Box, Progress, Text } = $.ui.resolve(e)
-    const cards = await read($, agents)
+    const els = $.ui.resolve(e)
+    const { Box, Progress, Text } = els
+    const Svg = e.surface !== 'terminal' && 'Svg' in els ? els.Svg : null
     const live = new Map((await $.agent.list().catch(() => [])).map(a => [a.id, a]))
+    // A run the engine already counts as over is drawn over, even before its report arrives.
+    const over: Record<string, AgentCard['status']> = { completed: 'completed', failed: 'failed', killed: 'stopped' }
+    const cards = (await read($, agents)).map(c => {
+      const ended = c.status === 'running' ? over[live.get(c.id)?.taskStatus ?? ''] : undefined
+      return ended ? { ...c, status: ended } : c
+    })
     const now = await $.clock.now()
     const usage = await $.session.usage().catch(() => null)
-    const tokensOf = (c: AgentCard) => live.get(c.id)?.tokenCount || c.tokens
+    // Every request the subagent made, as /cost counts them; the latest reading before the first count.
+    const tokensOf = (c: AgentCard) => {
+      const a = live.get(c.id)
+      const summed = (a?.usage ?? []).reduce((n, u) => n + u.input_tokens + u.output_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens, 0)
+      return summed || a?.tokenCount || c.tokens
+    }
     const totalTokens = cards.reduce((n, c) => n + tokensOf(c), 0)
     const first = Math.min(...cards.map(c => c.startedAt))
     const last = cards.some(c => c.status === 'running') ? now : Math.max(...cards.map(c => c.endedAt ?? now))
     const running = cards.filter(c => c.status === 'running')
     const finished = cards.filter(c => c.status !== 'running')
+    const barPx = Math.max(120, Math.min(900, ((e.props.bodyColumns as number) || 60) * 8 - 90))
 
     if (cards.length === 0) return <Text dimColor>No subagents in this chat yet.</Text>
 
@@ -348,22 +362,38 @@ export const register: Register = (on, options) => {
       const a = live.get(c.id)
       const color = c.status === 'failed' ? 'red' : CARD_COLORS[c.color]!
       const state = c.status === 'running' ? 'Working' : c.status === 'completed' ? 'Done' : c.status === 'failed' ? 'Failed' : 'Stopped'
-      const effort = a?.effort !== undefined ? ` · ${a.effort}` : ''
-      return (
-        <Box key={c.id} flexDirection="column" borderStyle="round" paddingX={1} marginBottom={1}>
+      const level = a?.effort ?? a?.lastRequest?.effort
+      const effort = level !== undefined ? ` · ${level}` : ''
+      const isWorking = c.status === 'running'
+      const body = (
+        <Box flexDirection="column" flexGrow={1}>
           <Box flexDirection="row" justifyContent="space-between">
             <Text bold wrap="truncate-end">{c.title}</Text>
             <Text color={c.status === 'completed' ? 'green' : undefined}>{c.status === 'completed' ? '✓' : c.status === 'running' ? '…' : '✗'}</Text>
           </Box>
           <Box flexDirection="row" justifyContent="space-between">
-            <Text dimColor wrap="truncate-end">{`${c.type} · ${a?.model ?? c.model}${effort}`}</Text>
+            <Text dimColor wrap="truncate-end">{`${c.type} · ${prettyModel(a?.model ?? c.model)}${effort}`}</Text>
             <Text dimColor>{`${formatTokens(tokensOf(c))} tokens · ${formatDuration((c.endedAt ?? now) - c.startedAt)}`}</Text>
           </Box>
           <Text color={c.status === 'running' ? BAR_COLORS.MID : c.status === 'completed' ? 'green' : 'red'}>{`${state} · ${c.stepCount} steps`}</Text>
           {c.steps.map((s, i) => (
             <Text key={`s${i}`} dimColor wrap="truncate-end">{s}</Text>
           ))}
-          <Progress label={c.title} value={c.status === 'running' ? undefined : 1} max={1} valueText={`${c.stepCount} steps`} color={color} />
+          {Svg ? (
+            <Svg source={cardBarSvg(color, isWorking, barPx)} alt={`${c.title}: ${state}`} width={barPx} height={CARD_BAR} />
+          ) : (
+            <Progress label={`${state} · ${c.stepCount} steps`} value={isWorking ? undefined : 1} max={1} color={color} />
+          )}
+        </Box>
+      )
+      return (
+        <Box key={c.id} flexDirection="row" gap={1} borderStyle="round" paddingX={1} marginBottom={1}>
+          {Svg ? (
+            <Box flexShrink={0}>
+              <Svg source={critterSvg(color, isWorking, c.status === 'completed')} alt={isWorking ? 'working' : state} width={CRITTER_W} height={CRITTER_H} />
+            </Box>
+          ) : null}
+          {body}
         </Box>
       )
     }

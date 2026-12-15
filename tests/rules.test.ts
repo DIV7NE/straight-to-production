@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { TIERS, describeStep, formatDuration, formatTokens, isOnTier, isSource, isTestCommand, parseBrief, riskOf, signalsIn } from '../hooks/rules'
+import { TIERS, describeStep, formatDuration, formatTokens, isOnTier, isPlumbing, prettyModel, isSource, isTestCommand, parseBrief, riskOf, signalsIn } from '../hooks/rules'
 
 test('destructive commands that reach outside the project are flagged', async () => {
   for (const command of [
@@ -82,7 +82,10 @@ test('the current model is matched to a tier by family', async () => {
 })
 
 test('a subagent step reads as what it is doing', async () => {
-  expect(describeStep('Read', { file_path: 'D:\\p\\src\\app.ts' })).toBe('Reading app.ts')
+  expect(describeStep('Read', { file_path: 'D:\\p\\src\\app.ts' })).toBe('Reading src/app.ts')
+  expect(prettyModel('claude-haiku-5-5')).toBe('Haiku 5.5')
+  expect(prettyModel('gpt-x')).toBe('gpt-x')
+  expect(isPlumbing('SubagentHandback')).toBe(true)
   expect(describeStep('Bash', { command: 'npm test', description: 'Run the tests' })).toBe('Running: Run the tests')
   expect(describeStep('WebFetch', { url: 'https://docs.example.com/a/b' })).toBe('Opening docs.example.com')
   expect(describeStep('mcp__ctx__query', {})).toBe('Using query')

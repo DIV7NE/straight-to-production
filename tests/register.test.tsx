@@ -258,6 +258,33 @@ for (const surface of ['terminal', 'desktop'] as const) {
     expect(text).toContain('Finished · 1')
     expect(text).toContain('Done · 2 steps')
     expect(text).toContain('Opening docs.example.com')
-    expect(text).toContain('general-purpose · claude-sonnet-5-5 · medium')
+    expect(text).toContain('general-purpose · Sonnet 5.5 · medium')
   })
 }
+
+test('a card sums every request of its agent and shows it finished once the engine says so', async ($, on) => {
+  rig(on, {})
+  mock.clock(on, { now: 1_000_000 })
+  on('agent.spawn', async () => ({ model: 'claude-haiku-5-5', agentId: 'a1' }) as never)
+  const usage = (n: number) => ({ input_tokens: n, output_tokens: n, cache_read_input_tokens: n, cache_creation_input_tokens: n })
+  on('agent.list', async () => ({ value: [{ id: 'a1', tokenCount: 49_000, taskStatus: 'completed', usage: [usage(10_000), usage(26_250)] }] }) as never)
+  on('session.usage', async () => ({ value: { startedAt: 0, context: {}, rateLimits: [], cost: { usd: 0.28 } } }) as never)
+  on('ui.open', async () => ({ value: { isPlaced: true } }) as never)
+  await $.session.start({ cwd: '/proj', surface: 'terminal', isInteractive: true })
+  await $.agent.spawn({ tool_use_id: 's1', prompt: 'x', description: 'List skills', subagentType: 'Explore' } as never)
+  await $.tool.call({ tool: 'SubagentHandback', agentId: 'a1' } as never)
+
+  const ui = await $.ui.mount({
+    plugin: 'stpx',
+    surface: 'terminal',
+    component: 'Pane',
+    requestId: 'stpx-agents',
+    props: { title: 'stpx agents', isFocused: false, bodyColumns: 60, placement: 'dock', scroll: {}, view: {} },
+  } as never)
+  const text = (await ui.find({ type: 'Box' }))?.text ?? ''
+  await ui.unmount()
+  expect(text).toContain('145k tokens')
+  expect(text).toContain('Finished · 1')
+  expect(text).toContain('Done · 0 steps')
+  expect(text).not.toContain('SubagentHandback')
+})
