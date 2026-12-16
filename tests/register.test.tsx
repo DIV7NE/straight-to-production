@@ -289,8 +289,15 @@ test('a card sums every request of its agent and shows it finished once the engi
   expect(text).not.toContain('SubagentHandback')
 })
 
-test('auto mode keeps the model once the conversation is large, since a switch rebuilds the cache', async ($, on) => {
+test('auto mode asks before a switch that rebuilds a large cache, and switches on yes', async ($, on) => {
   const toasts: string[] = []
+  const questions: string[] = []
+  let answer = 'Stay on this model'
+  on('tool.call', { tool: 'AskUserQuestion' }, async ($, e) => {
+    const q = (e as unknown as { questions: { question: string }[] }).questions[0]?.question ?? ''
+    questions.push(q)
+    return { result: { answers: { [q]: answer } } } as never
+  })
   rig(on, {})
   on('store.get', async () => ({ value: 'auto' }) as never)
   on('ui.toast', async ($, e) => {
@@ -305,12 +312,19 @@ test('auto mode keeps the model once the conversation is large, since a switch r
   await $.session.start({ cwd: '/proj', surface: 'terminal', isInteractive: true })
   await $.prompt.submit({ text: LONG_PROMPT, origin: { kind: 'composer' }, wait: false })
   expect(await bandText($, 'terminal')).toContain('router auto: sonnet · medium')
+  expect(questions).toHaveLength(0)
 
   tokens = 120_000
   label = 3
   await $.prompt.submit({ text: `${LONG_PROMPT} and redesign the whole module`, origin: { kind: 'composer' }, wait: false })
+  expect(questions.at(-1)).toContain('fable · high fits this task better')
+  expect(questions.at(-1)).toContain('120k')
   expect(await bandText($, 'terminal')).toContain('router auto: sonnet · medium')
-  expect(toasts.at(-1)).toContain('fable · high fits this task, but switching now would rebuild the cache')
+
+  answer = 'Switch now'
+  await $.prompt.submit({ text: `${LONG_PROMPT} and redesign the other module`, origin: { kind: 'composer' }, wait: false })
+  expect(questions).toHaveLength(2)
+  expect(await bandText($, 'terminal')).toContain('router auto: fable · high')
 })
 
 test('a /model switch wins over the auto pick', async ($, on) => {

@@ -192,6 +192,22 @@ async function applyModes($: EngineInterface, mode: RouterMode, set: ModeSet | u
   }
 }
 
+const SWITCH_NOW = 'Switch now'
+const SWITCH_ALWAYS = 'Always switch'
+
+/** Past SWITCH_LIMIT a switch rewrites the whole context to cache, so the person decides, unless they chose always. */
+async function shouldSwitch($: EngineInterface, name: string, contextTokens: number) {
+  if ((await $.store.get('switch').catch(() => undefined)) === 'always') return true
+  const answer = await $.ui
+    .ask(`${name} fits this task better. Switching rewrites about ${formatTokens(contextTokens)} of context to the cache once. Switch?`, {
+      header: 'stpx router',
+      options: [SWITCH_NOW, 'Stay on this model', SWITCH_ALWAYS],
+    })
+    .catch(() => '')
+  if (answer === SWITCH_ALWAYS) await $.store.set('switch', 'always').catch(() => undefined)
+  return answer === SWITCH_NOW || answer === SWITCH_ALWAYS
+}
+
 const PLANNERS =/^mcp__(helper-desk__plan|ccd_turn__update_plan)$/
 const HUMAN_ORIGINS = new Set(['composer', 'bridge', 'sdk', 'channel'])
 
@@ -267,11 +283,11 @@ export const register: Register = (on, options) => {
         // again), so once a conversation is large a switch can cost more than the cheaper model saves.
         const contextTokens = (await $.session.usage().catch(() => null))?.context.tokens ?? 0
         const isSwitchCheap = previous === null || previous.name === tier.name || contextTokens < SWITCH_LIMIT
-        if (mode === 'auto' && isSwitchCheap) {
+        if (mode === 'auto' && (isSwitchCheap || (await shouldSwitch($, tier.name, contextTokens)))) {
           await update($, pick, () => chosen)
           if (previous?.name !== tier.name) $.ui.toast(`stpx: running this on ${tier.name}`)
         } else if (mode === 'auto') {
-          $.ui.toast(`stpx: ${tier.name} fits this task, but switching now would rebuild the cache; /model to switch anyway`)
+          $.ui.toast(`stpx: staying on ${previous?.name ?? 'the current model'}`)
         } else if (currentModel && !isOnTier(currentModel, tier)) {
           await update($, pick, () => chosen)
           $.ui.toast(`stpx: you are on ${currentModel}; ${tier.name} fits this task better (/model to switch)`)
@@ -705,6 +721,7 @@ export const register: Register = (on, options) => {
             routedFrom = ''
             await update($, router, () => nextMode)
             await $.store.set('router', nextMode)
+            if (nextMode === 'off') await $.store.set('switch', 'ask')
           }}
         />
         <Button key="agents" plain label="agents" onPress={() => void $.ui.open({ id: PANE, title: 'stpx agents' })} />
