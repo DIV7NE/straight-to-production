@@ -185,3 +185,43 @@ export function isScratch(path: string): boolean {
 export function choicesText(task: string, items: readonly { key: string; label: string }[]): string {
   return `${task}\n\nCategories:\n${items.map(i => `${i.key}: ${i.label}`).join('\n')}`
 }
+
+export type ChatLine = { role: 'task' | 'agent' | 'tool' | 'result' | 'error' | 'you'; text: string }
+
+/**
+ * Turns the tail of a subagent's transcript (JSON lines) into what the panel shows: its task, what it
+ * said, the tools it called and whether they failed. A line cut off by the read's start is skipped.
+ */
+export function parseTranscript(text: string, limit = 40): ChatLine[] {
+  const out: ChatLine[] = []
+  for (const raw of text.split('\n')) {
+    let row: { type?: string; message?: { content?: unknown }; origin?: { kind?: string } }
+    try {
+      row = JSON.parse(raw)
+    } catch {
+      continue
+    }
+    const content = row.message?.content
+    if (row.type === 'user' && typeof content === 'string') {
+      out.push({ role: out.length === 0 ? 'task' : 'you', text: content.trim() })
+      continue
+    }
+    if (!Array.isArray(content)) continue
+    for (const part of content as Record<string, unknown>[]) {
+      if (part.type === 'text' && typeof part.text === 'string' && part.text.trim()) {
+        out.push({ role: row.type === 'assistant' ? 'agent' : 'you', text: part.text.trim() })
+      } else if (part.type === 'tool_use' && typeof part.name === 'string') {
+        out.push({ role: 'tool', text: describeStep(part.name, (part.input ?? {}) as Record<string, unknown>) })
+      } else if (part.type === 'tool_result' && part.is_error === true) {
+        const body = typeof part.content === 'string' ? part.content : JSON.stringify(part.content ?? '')
+        out.push({ role: 'error', text: body.slice(0, 200) })
+      }
+    }
+  }
+  return out.slice(-limit)
+}
+
+/** Where a subagent's transcript lies, next to the session's own: `<session>/subagents/agent-<id>.jsonl`. */
+export function agentTranscriptPath(sessionTranscript: string, agentId: string): string {
+  return `${sessionTranscript.replace(/\.jsonl$/, '')}/subagents/agent-${agentId}.jsonl`
+}

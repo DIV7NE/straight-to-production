@@ -403,3 +403,91 @@ test('the classifier is given short labels it can answer exactly, with the defin
   expect(await bandText($, 'terminal')).toContain('router auto: opus · high')
   expect(await bandText($, 'terminal')).toContain('autopilot on')
 })
+
+const PANE_TARGET = {
+  plugin: 'stpx',
+  component: 'Pane',
+  requestId: 'stpx-agents',
+  props: { title: 'stpx agents', isFocused: false, bodyColumns: 60, placement: 'dock', scroll: {}, view: {} },
+} as const
+
+test('the agents panel opens a subagent, shows its chat, messages it and stops it (desktop)', async ($, on) => {
+  const viewed: unknown[] = []
+  const sent: unknown[] = []
+  const stopped: unknown[] = []
+  const transcript = [
+    JSON.stringify({ type: 'user', message: { content: 'Count the TypeScript files' } }),
+    JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'On it.' }, { type: 'tool_use', name: 'Glob', input: { pattern: '**/*.ts' } }] } }),
+  ].join('\n')
+  mock.clock(on, { now: 1_000_000 })
+  on('session.start', async ($, e) => ({ cwd: e.cwd }) as never)
+  on('session.cwd', async () => ({ value: '/proj' }) as never)
+  on('session.info', async () => ({ value: { transcriptPath: '/home/.claude/projects/p/sess.jsonl' } }) as never)
+  on('fs.exists', async ($, e) => ({ value: /agent-a1\.jsonl$/.test((e as { path: string }).path) }) as never)
+  on('fs.stat', async () => ({ value: { kind: 'file', size: transcript.length, mtimeMs: 0, isLink: false, version: 1 } }) as never)
+  on('fs.read', async ($, e) => ({ value: /agent-a1/.test((e as { path: string }).path) ? transcript : 'core text' }) as never)
+  on('agent.spawn', async () => ({ model: 'claude-haiku-5-5', agentId: 'a1' }) as never)
+  on('agent.list', async () => ({ value: [{ id: 'a1', taskStatus: 'running', tokenCount: 1000 }] }) as never)
+  on('ui.open', async () => ({ value: { isPlaced: true } }) as never)
+  on('ui.view', async ($, e) => {
+    viewed.push(e)
+    return { value: {} } as never
+  })
+  on('session.send', async ($, e) => {
+    sent.push(e)
+    return { isDelivered: true } as never
+  })
+  on('tool.call', async ($, e) => {
+    stopped.push(e)
+    return { result: 'ok' } as never
+  })
+  on('ui.toast', async () => ({ value: undefined }) as never)
+  on('ui.render', async ($, e) => {
+    const { Box } = $.ui.resolve(e)
+    return (<Box />) as never
+  })
+  await $.session.start({ cwd: '/proj', surface: 'desktop', isInteractive: true })
+  await $.agent.spawn({ tool_use_id: 's1', prompt: 'Count the TypeScript files', description: 'Count TS files', subagentType: 'Explore' } as never)
+
+  const ui = await $.ui.mount({ ...PANE_TARGET, surface: 'desktop' } as never)
+  await ui.press({ key: 'open-a1' })
+  expect(viewed).toEqual([expect.objectContaining({ agentId: 'a1' })])
+
+  await ui.press({ key: 'menu-a1' })
+  await ui.press({ key: 'm-stop-a1' })
+  expect(stopped).toEqual([expect.objectContaining({ tool: 'TaskStop', task_id: 'a1' })])
+
+  await ui.input({ key: 'msg-a1', text: 'also count tests/' })
+  // The engine spells { agentId } the SendMessage tool's way before delivering it.
+  expect(sent).toEqual([expect.objectContaining({ to: 'a1', text: 'also count tests/' })])
+
+  await ui.press({ key: 'm-here-a1' })
+  const chat = (await ui.find({ type: 'Box' }))?.text ?? ''
+  expect(chat).toContain('← All agents')
+  expect(chat).toContain('Task: Count the TypeScript files')
+  expect(chat).toContain('On it.')
+  expect(chat).toContain('→ Searching **/*.ts')
+  await ui.press({ key: 'back' })
+  expect((await ui.find({ type: 'Box' }))?.text ?? '').toContain('Running · 1')
+  await ui.unmount()
+})
+
+test('a card the engine dropped without a report is drawn ended after a minute', async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  rig(on, {})
+  on('agent.spawn', async () => ({ model: 'claude-sonnet-5-5', agentId: 'gone' }) as never)
+  on('agent.list', async () => ({ value: [] }) as never)
+  on('ui.open', async () => ({ value: { isPlaced: true } }) as never)
+  await $.session.start({ cwd: '/proj', surface: 'terminal', isInteractive: true })
+  await $.agent.spawn({ tool_use_id: 's1', prompt: 'x', description: 'Classify callers', subagentType: 'general-purpose' } as never)
+  const text = async () => {
+    const ui = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' } as never)
+    const t = (await ui.find({ type: 'Box' }))?.text ?? ''
+    await ui.unmount()
+    return t
+  }
+  expect(await text()).toContain('Running · 1')
+  await clock.advance(61_000)
+  expect(await text()).toContain('Finished · 1')
+  expect(await text()).toContain('Ended')
+})

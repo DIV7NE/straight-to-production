@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { TIERS, isScratch, describeStep, formatDuration, formatTokens, isOnTier, isPlumbing, prettyModel, isSource, isTestCommand, parseBrief, riskOf, signalsIn } from '../hooks/rules'
+import { TIERS, agentTranscriptPath, isScratch, parseTranscript, describeStep, formatDuration, formatTokens, isOnTier, isPlumbing, prettyModel, isSource, isTestCommand, parseBrief, riskOf, signalsIn } from '../hooks/rules'
 
 test('destructive commands that reach outside the project are flagged', async () => {
   for (const command of [
@@ -140,4 +140,25 @@ test('scratch and backup copies are told apart from project files', async () => 
   for (const path of ['src/app.ts', 'src/template.ts', 'docs/debugging.md', 'src/oldest-first.ts', 'tests/app.test.ts', 'src/v2/api.ts', 'CHANGELOG.md']) {
     expect(isScratch(path), path).toBe(false)
   }
+})
+
+test('a subagent transcript reads as its task, its words, its tool calls and its failures', async () => {
+  const lines = [
+    '{"type":"assistant","message":{"content":[{"type":"text","text":"cut off"}]', // a partial line from the read's start
+    JSON.stringify({ type: 'user', message: { content: 'Count the TypeScript files' } }),
+    JSON.stringify({ type: 'assistant', message: { content: [{ type: 'thinking', thinking: 'hidden' }, { type: 'text', text: 'Looking now.' }, { type: 'tool_use', name: 'Glob', input: { pattern: '**/*.ts' } }] } }),
+    JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', content: 'a.ts', is_error: false }] } }),
+    JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Read', input: { file_path: 'D:\\p\\src\\a.ts' } }] } }),
+    JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', content: 'File not found', is_error: true }] } }),
+    JSON.stringify({ type: 'user', message: { content: 'also check tests/' } }),
+  ].join('\n')
+  expect(parseTranscript(lines)).toEqual([
+    { role: 'task', text: 'Count the TypeScript files' },
+    { role: 'agent', text: 'Looking now.' },
+    { role: 'tool', text: 'Searching **/*.ts' },
+    { role: 'tool', text: 'Reading src/a.ts' },
+    { role: 'error', text: 'File not found' },
+    { role: 'you', text: 'also check tests/' },
+  ])
+  expect(agentTranscriptPath('C:\\u\\.claude\\projects\\p\\abc.jsonl', 'a12')).toBe('C:\\u\\.claude\\projects\\p\\abc/subagents/agent-a12.jsonl')
 })

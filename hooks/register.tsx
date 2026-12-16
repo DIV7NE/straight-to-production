@@ -2,8 +2,8 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
 import type { AgentCard, RouterMode, Signals, Task, TaskStatus, TestState } from '../types'
-import { MODE_SETS, TIERS, choicesText, describeStep, isScratch, formatDuration, formatTokens, isOnTier, isPlumbing, prettyModel, isSource, isTestCommand, modeSetFor, parseBrief, riskOf, signalsIn, tierFor } from './rules'
-import type { ModeSet } from './rules'
+import { MODE_SETS, TIERS, agentTranscriptPath, choicesText, describeStep, parseTranscript, isScratch, formatDuration, formatTokens, isOnTier, isPlumbing, prettyModel, isSource, isTestCommand, modeSetFor, parseBrief, riskOf, signalsIn, tierFor } from './rules'
+import type { ChatLine, ModeSet } from './rules'
 import { BAR_COLORS, BAR_H, barCells, barSvg } from './bar'
 import { CARD_BAR, CRITTER_H, CRITTER_W, cardBarSvg, critterSvg } from './art'
 
@@ -18,8 +18,14 @@ const isBarHidden = atom({ plugin: 'stpx', key: 'isBarHidden' } as const, false)
 const agents = atom({ plugin: 'stpx', key: 'agents' } as const, [])
 // Files the agent created in the project this session, relative to its root, for the hygiene check.
 const created = atom({ plugin: 'stpx', key: 'created' } as const, [])
+// The subagent whose conversation the panel shows, and the card whose actions are open.
+const openAgent = atom({ plugin: 'stpx', key: 'openAgent' } as const, null)
+const menuAgent = atom({ plugin: 'stpx', key: 'menuAgent' } as const, null)
 const PANE = 'stpx-agents'
 const MAX_CARDS = 40
+// How long a card the engine no longer lists may stay Working before it is drawn ended.
+const LOST_AFTER_MS = 60_000
+const CHAT_TAIL_BYTES = 256 * 1024
 const CARD_COLORS = ['#d97757', '#14b8a6', '#eab308', '#22c55e', '#3b82f6', '#ec4899'] as const
 
 /** Records a file the agent created inside the project, as a path relative to the project root. */
@@ -40,6 +46,18 @@ async function scratchLeft($: EngineInterface) {
     if (await $.fs.exists(`${root}/${rel}`).catch(() => false)) left.push(rel)
   }
   return left
+}
+
+/** The tail of a subagent's transcript as chat lines, or why there is nothing to show. */
+async function readAgentChat($: EngineInterface, agentId: string): Promise<ChatLine[] | string> {
+  const { transcriptPath } = await $.session.info()
+  if (!transcriptPath) return 'This session keeps no transcript on disk.'
+  const path = agentTranscriptPath(transcriptPath, agentId)
+  if (!(await $.fs.exists(path).catch(() => false))) return 'No transcript for this agent yet.'
+  const { size } = await $.fs.stat(path)
+  const offset = Math.max(0, size - CHAT_TAIL_BYTES)
+  const lines = parseTranscript(String(await $.fs.read(path, { offset, length: size - offset })))
+  return lines.length > 0 ? lines : 'Nothing in the transcript yet.'
 }
 
 /** Logs a subagent's tool call on its card: the last three steps and a count. */
@@ -376,6 +394,7 @@ export const register: Register = (on, options) => {
       steps: [],
       stepCount: 0,
       color: list.length % CARD_COLORS.length,
+      prompt: e.prompt,
     }
     await update($, agents, cards => [...cards.filter(c => c.id !== id), card].slice(-MAX_CARDS))
     if (list.length === 0) void $.ui.open({ id: PANE, title: 'stpx agents' })
@@ -394,16 +413,21 @@ export const register: Register = (on, options) => {
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const els = $.ui.resolve(e)
-    const { Box, Progress, Text } = els
+    const { Box, Button, Input, Progress, Text } = els
     const Svg = e.surface !== 'terminal' && 'Svg' in els ? els.Svg : null
     const live = new Map((await $.agent.list().catch(() => [])).map(a => [a.id, a]))
-    // A run the engine already counts as over is drawn over, even before its report arrives.
+    const now = await $.clock.now()
+    // A run the engine counts as over is drawn over, even before its report arrives. One the engine
+    // no longer lists at all was dropped without a report, so after a grace period it is drawn ended.
     const over: Record<string, AgentCard['status']> = { completed: 'completed', failed: 'failed', killed: 'stopped' }
     const cards = (await read($, agents)).map(c => {
-      const ended = c.status === 'running' ? over[live.get(c.id)?.taskStatus ?? ''] : undefined
+      if (c.status !== 'running') return c
+      const a = live.get(c.id)
+      const ended = a ? over[a.taskStatus] : now - c.startedAt > LOST_AFTER_MS ? 'stopped' : undefined
       return ended ? { ...c, status: ended } : c
     })
-    const now = await $.clock.now()
+    const opened = await read($, openAgent)
+    const menu = await read($, menuAgent)
     const usage = await $.session.usage().catch(() => null)
     // Every request the subagent made, as /cost counts them; the latest reading before the first count.
     const tokensOf = (c: AgentCard) => {
@@ -411,14 +435,77 @@ export const register: Register = (on, options) => {
       const summed = (a?.usage ?? []).reduce((n, u) => n + u.input_tokens + u.output_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens, 0)
       return summed || a?.tokenCount || c.tokens
     }
+    const stateOf = (c: AgentCard) => (c.status === 'running' ? 'Working' : c.status === 'completed' ? 'Done' : c.status === 'failed' ? 'Failed' : 'Ended')
+    const describe = (c: AgentCard) => {
+      const a = live.get(c.id)
+      const level = a?.effort ?? a?.lastRequest?.effort
+      return `${c.type} · ${prettyModel(a?.model ?? c.model)}${level !== undefined ? ` · ${level}` : ''}`
+    }
+
+    // Opening a subagent: its live transcript in the main view, as the tasks list does; once the engine
+    // has dropped it that view is refused, so the panel shows what its transcript file holds instead.
+    const openMain = async (id: string) => {
+      const r = await $.ui.view({ agentId: id })
+      if ('deny' in r && r.deny) await update($, openAgent, () => id)
+    }
+    const messageBox = (id: string) => (
+      <Input
+        key={`msg-${id}`}
+        placeholder="Message this agent"
+        submitLabel="Send"
+        onSubmit={async text => {
+          if (!text.trim()) return
+          const sent = await $.session.send({ to: { agentId: id }, text: text.trim() })
+          $.ui.toast(sent.isDelivered ? 'stpx: message sent to the agent' : `stpx: not sent: ${sent.reason}`)
+        }}
+      />
+    )
+
+    if (cards.length === 0) return <Text dimColor>No subagents in this chat yet.</Text>
+
+    const shown = opened ? cards.find(c => c.id === opened) : undefined
+    if (shown) {
+      const chat = await readAgentChat($, shown.id)
+      const style: Record<ChatLine['role'], { prefix: string; color?: string; dim?: boolean }> = {
+        task: { prefix: 'Task: ' },
+        agent: { prefix: '' },
+        tool: { prefix: '→ ', dim: true },
+        result: { prefix: '', dim: true },
+        error: { prefix: '✗ ', color: 'red' },
+        you: { prefix: 'You: ', color: BAR_COLORS.MID },
+      }
+      return (
+        <Box flexDirection="column" gap={1}>
+          <Box flexDirection="row" columnGap={2}>
+            <Button key="back" plain label="← All agents" onPress={() => update($, openAgent, () => null)} />
+            {live.has(shown.id) ? <Button key={`main-${shown.id}`} plain label="Open in main view" onPress={() => openMain(shown.id)} /> : null}
+          </Box>
+          <Box flexDirection="column">
+            <Text bold>{shown.title}</Text>
+            <Text dimColor>{`${describe(shown)} · ${stateOf(shown)} · ${formatTokens(tokensOf(shown))} tokens`}</Text>
+          </Box>
+          <Box flexDirection="column">
+            {typeof chat === 'string' ? (
+              <Text dimColor>{chat}</Text>
+            ) : (
+              chat.map((l, i) => (
+                <Text key={`l${i}`} color={style[l.role].color} dimColor={style[l.role].dim} bold={l.role === 'task'} wrap="wrap">
+                  {`${style[l.role].prefix}${clip(l.text, 600)}`}
+                </Text>
+              ))
+            )}
+          </Box>
+          {messageBox(shown.id)}
+        </Box>
+      )
+    }
+
     const totalTokens = cards.reduce((n, c) => n + tokensOf(c), 0)
     const first = Math.min(...cards.map(c => c.startedAt))
     const last = cards.some(c => c.status === 'running') ? now : Math.max(...cards.map(c => c.endedAt ?? now))
     const running = cards.filter(c => c.status === 'running')
     const finished = cards.filter(c => c.status !== 'running')
-    const barPx = Math.max(120, Math.min(900, ((e.props.bodyColumns as number) || 60) * 8 - 90))
-
-    if (cards.length === 0) return <Text dimColor>No subagents in this chat yet.</Text>
+    const barPx = Math.max(120, Math.min(900, ((e.props.bodyColumns as number) || 60) * 8 - 130))
 
     const stat = (label: string, value: string) => (
       <Box key={label} flexDirection="column" borderStyle="round" paddingX={1} flexGrow={1}>
@@ -428,23 +515,20 @@ export const register: Register = (on, options) => {
     )
 
     const card = (c: AgentCard) => {
-      const a = live.get(c.id)
       const color = c.status === 'failed' ? 'red' : CARD_COLORS[c.color]!
-      const state = c.status === 'running' ? 'Working' : c.status === 'completed' ? 'Done' : c.status === 'failed' ? 'Failed' : 'Stopped'
-      const level = a?.effort ?? a?.lastRequest?.effort
-      const effort = level !== undefined ? ` · ${level}` : ''
+      const state = stateOf(c)
       const isWorking = c.status === 'running'
       const body = (
         <Box flexDirection="column" flexGrow={1}>
           <Box flexDirection="row" justifyContent="space-between">
             <Text bold wrap="truncate-end">{c.title}</Text>
-            <Text color={c.status === 'completed' ? 'green' : undefined}>{c.status === 'completed' ? '✓' : c.status === 'running' ? '…' : '✗'}</Text>
+            <Text color={c.status === 'completed' ? 'green' : undefined}>{c.status === 'completed' ? '✓' : isWorking ? '…' : '✗'}</Text>
           </Box>
           <Box flexDirection="row" justifyContent="space-between">
-            <Text dimColor wrap="truncate-end">{`${c.type} · ${prettyModel(a?.model ?? c.model)}${effort}`}</Text>
+            <Text dimColor wrap="truncate-end">{describe(c)}</Text>
             <Text dimColor>{`${formatTokens(tokensOf(c))} tokens · ${formatDuration((c.endedAt ?? now) - c.startedAt)}`}</Text>
           </Box>
-          <Text color={c.status === 'running' ? BAR_COLORS.MID : c.status === 'completed' ? 'green' : 'red'}>{`${state} · ${c.stepCount} steps`}</Text>
+          <Text color={isWorking ? BAR_COLORS.MID : c.status === 'completed' ? 'green' : 'red'}>{`${state} · ${c.stepCount} steps`}</Text>
           {c.steps.map((s, i) => (
             <Text key={`s${i}`} dimColor wrap="truncate-end">{s}</Text>
           ))}
@@ -455,14 +539,52 @@ export const register: Register = (on, options) => {
           )}
         </Box>
       )
-      return (
-        <Box key={c.id} flexDirection="row" gap={1} borderStyle="round" paddingX={1} marginBottom={1}>
-          {Svg ? (
+      // On a desktop the whole card is one button; the terminal's Progress cannot sit in one, so there
+      // the menu's Open does it.
+      const face = Svg ? (
+        <Button key={`open-${c.id}`} plain label={c.title} onPress={() => openMain(c.id)}>
+          <Box flexDirection="row" gap={1}>
             <Box flexShrink={0}>
               <Svg source={critterSvg(color, isWorking, c.status === 'completed')} alt={isWorking ? 'working' : state} width={CRITTER_W} height={CRITTER_H} />
             </Box>
+            {body}
+          </Box>
+        </Button>
+      ) : (
+        body
+      )
+      const isMenuOpen = menu === c.id
+      return (
+        <Box key={c.id} flexDirection="column" borderStyle="round" paddingX={1} marginBottom={1}>
+          <Box flexDirection="row" gap={1}>
+            <Box flexGrow={1}>{face}</Box>
+            <Box flexShrink={0}>
+              <Button key={`menu-${c.id}`} plain label={isMenuOpen ? '✕' : '⋯'} onPress={() => update($, menuAgent, m => (m === c.id ? null : c.id))} />
+            </Box>
+          </Box>
+          {isMenuOpen ? (
+            <Box flexDirection="column" gap={1}>
+              <Box flexDirection="row" flexWrap="wrap" columnGap={2}>
+                {live.has(c.id) ? <Button key={`m-open-${c.id}`} plain label="Open" onPress={() => openMain(c.id)} /> : null}
+                <Button key={`m-here-${c.id}`} plain label="Show here" onPress={() => update($, openAgent, () => c.id)} />
+                {isWorking ? (
+                  <Button
+                    key={`m-stop-${c.id}`}
+                    plain
+                    label="Stop"
+                    onPress={async () => {
+                      const r = (await $.tool.call({ tool: 'TaskStop', task_id: c.id } as never)) as { isError?: boolean; deny?: string }
+                      $.ui.toast(r.deny || r.isError ? `stpx: could not stop ${c.title}` : `stpx: stopping ${c.title}`)
+                    }}
+                  />
+                ) : null}
+                {c.prompt ? <Button key={`m-prompt-${c.id}`} plain label="Copy prompt" onPress={p => $.ui.copy({ text: c.prompt!, surface: p.surface })} /> : null}
+                <Button key={`m-id-${c.id}`} plain label="Copy id" onPress={p => $.ui.copy({ text: c.id, surface: p.surface })} />
+                <Button key={`m-rm-${c.id}`} plain label="Remove card" onPress={() => update($, agents, list => list.filter(x => x.id !== c.id))} />
+              </Box>
+              {messageBox(c.id)}
+            </Box>
           ) : null}
-          {body}
         </Box>
       )
     }
