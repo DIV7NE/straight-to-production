@@ -26,6 +26,7 @@ declare module 'claude-code' {
       created: string[]
       openAgent: string | null
       menuAgent: string | null
+      answeredBy: string
     }
   }
 }

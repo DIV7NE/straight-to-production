@@ -491,3 +491,14 @@ test('a card the engine dropped without a report is drawn ended after a minute',
   expect(await text()).toContain('Finished · 1')
   expect(await text()).toContain('Ended')
 })
+
+test('the band shows the model the API says answered, not only the one the router chose', async ($, on) => {
+  rig(on, {})
+  on('turn.step', async function* () {
+    return { turnId: 't', index: 0, answer: 'hi', stopReason: 'end_turn', usage: { model: 'claude-sonnet-5-5', input_tokens: 1, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }, toolUses: [] } as never
+  })
+  await $.session.start({ cwd: '/proj', surface: 'terminal', isInteractive: true })
+  const step = $.turn.step({ turnId: 't', index: 0, model: 'claude-opus-5-5', messageCount: 1 })
+  for await (const _ of step) void _
+  expect(await bandText($, 'terminal')).toContain('answered by Sonnet 5.5')
+})

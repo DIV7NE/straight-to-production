@@ -21,6 +21,8 @@ const created = atom({ plugin: 'stpx', key: 'created' } as const, [])
 // The subagent whose conversation the panel shows, and the card whose actions are open.
 const openAgent = atom({ plugin: 'stpx', key: 'openAgent' } as const, null)
 const menuAgent = atom({ plugin: 'stpx', key: 'menuAgent' } as const, null)
+// The model the API reports for the main chat's latest response: proof of where a request really went.
+const answeredBy = atom({ plugin: 'stpx', key: 'answeredBy' } as const, '')
 const PANE = 'stpx-agents'
 const MAX_CARDS = 40
 // How long a card the engine no longer lists may stay Working before it is drawn ended.
@@ -296,6 +298,8 @@ export const register: Register = (on, options) => {
     if (!e.agentId) currentModel = e.model
     const chosen = isHeldByPerson ? null : picked
     const r = yield* next(chosen ? { ...e, model: chosen.model, ...(chosen.effort ? { effort: chosen.effort } : {}) } : e)
+    const replied = r.usage?.model
+    if (!e.agentId && replied && replied !== (await read($, answeredBy))) await update($, answeredBy, () => replied)
     if (!e.agentId) {
       for (const use of r.toolUses) {
         const input = (use.input ?? {}) as Record<string, unknown>
@@ -669,6 +673,7 @@ export const register: Register = (on, options) => {
     const testMark = { none: ['tests ◌', 'gray'], pass: ['tests ✓', 'green'], fail: ['tests ✗', 'red'], stale: ['tests ~', 'yellow'] }[t] as [string, string]
     const flags = signalCount(s)
     const made = await read($, created)
+    const replier = await read($, answeredBy)
     const tier = b?.bar === 'production' || b?.bar === 'prod' ? 'PROD' : b?.bar === 'mvp' ? 'MVP' : ''
     const routeLabel =
       mode === 'off' ? 'router off' : mode === 'auto' && isHeldByPerson ? 'router auto: held by /model' : `router ${mode}${chosen ? `: ${chosen.name}` : ''}`
@@ -686,6 +691,7 @@ export const register: Register = (on, options) => {
         {isTasks && checks.length > 0 ? chip('checks', `done ${checked}/${checks.length}`, checked === checks.length ? 'green' : undefined) : null}
         {chip('tests', testMark[0], testMark[1])}
         {flags > 0 ? chip('flags', `⚠ ${flags} leftovers`, 'yellow') : null}
+        {replier ? chip('answered', `answered by ${prettyModel(replier)}`, 'gray') : null}
         {made.length > 0 ? chip('created', `+${made.length} new file${made.length === 1 ? '' : 's'}`, made.some(isScratch) ? 'yellow' : undefined) : null}
         <Button key="autopilot" plain label={autopilot ? 'autopilot on' : 'autopilot off'} onPress={() => update($, isAutopilot, v => !v)} />
         <Button key="ownership" plain label={ownership ? 'ownership on' : 'ownership off'} onPress={() => update($, isOwnership, v => !v)} />
