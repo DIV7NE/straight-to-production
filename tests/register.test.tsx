@@ -380,3 +380,26 @@ for (const surface of ['terminal', 'desktop'] as const) {
     expect((await $.classic.Stop({ stop_hook_active: false })).block).toBeUndefined()
   })
 }
+
+test('the classifier is given short labels it can answer exactly, with the definitions in the text', async ($, on) => {
+  const toasts: string[] = []
+  rig(on, {})
+  on('store.get', async () => ({ value: 'auto' }) as never)
+  on('ui.toast', async ($, e) => {
+    toasts.push((e as { text: string }).text)
+    return { value: undefined } as never
+  })
+  on('session.usage', async () => ({ value: { startedAt: 0, context: { window: 200000, tokens: 1000 }, rateLimits: [] } }) as never)
+  on('prompt.submit', async ($, e) => ({ text: (e as { text: string }).text }) as never)
+  // A real model answers with the category's name, so the mock accepts nothing longer.
+  on('model.classify', async ($, e) => {
+    const { labels, text } = e as { labels: readonly string[]; text: string }
+    const wants = labels.includes('unattended') ? 'unattended' : 'complex'
+    expect(text).toContain(`${wants}:`)
+    return { value: labels.find(l => l === wants) } as never
+  })
+  await $.session.start({ cwd: '/proj', surface: 'terminal', isInteractive: true })
+  await $.prompt.submit({ text: LONG_PROMPT, origin: { kind: 'composer' }, wait: false })
+  expect(await bandText($, 'terminal')).toContain('router auto: opus · high')
+  expect(await bandText($, 'terminal')).toContain('autopilot on')
+})

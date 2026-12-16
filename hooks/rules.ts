@@ -71,29 +71,31 @@ export function isSource(path: string): boolean {
   return SOURCE.test(path) && !/(^|[\\/])\.stpx[\\/]/.test(path)
 }
 
-export type Tier = { label: string; name: string; model: string; effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' }
+export type Tier = { key: string; label: string; name: string; model: string; effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max' }
 
-// The labels are what the classifier reads, so each says what work belongs on that tier.
+// The classifier answers with the key alone; the label is the definition it reads in the text.
 export const TIERS: readonly Tier[] = [
-  { label: 'trivial: a lookup, a rename, a one-line fix or a short factual answer', name: 'haiku', model: 'haiku' },
-  { label: 'routine: a contained change or task with a clear path', name: 'sonnet · medium', model: 'sonnet', effort: 'medium' },
-  { label: 'complex: multi-file work, design choices, careful debugging, or orchestrating a few helper agents', name: 'opus · high', model: 'opus', effort: 'high' },
+  { key: 'trivial', label: 'a lookup, a rename, a one-line fix or a short factual answer', name: 'haiku', model: 'haiku' },
+  { key: 'routine', label: 'a contained change or task with a clear path', name: 'sonnet · medium', model: 'sonnet', effort: 'medium' },
+  { key: 'complex', label: 'multi-file work, design choices, careful debugging, or orchestrating a few helper agents', name: 'opus · high', model: 'opus', effort: 'high' },
   {
-    label: 'hard: long autonomous work, architecture, subtle bugs, high-stakes code, or orchestrating many parallel agents',
+    key: 'hard',
+    label: 'long autonomous work, architecture, subtle bugs, high-stakes code, or orchestrating many parallel agents',
     name: 'fable · high',
     model: 'fable',
     effort: 'high',
   },
   {
-    label: 'frontier: security research, reverse engineering, exploit analysis, or a problem stronger tiers already failed',
+    key: 'frontier',
+    label: 'security research, reverse engineering, exploit analysis, or a problem stronger tiers already failed',
     name: 'mythos · max',
     model: 'claude-mythos-5-2',
     effort: 'max',
   },
 ]
 
-export function tierFor(label: string | undefined): Tier | undefined {
-  return TIERS.find(t => t.label === label)
+export function tierFor(key: string | undefined): Tier | undefined {
+  return TIERS.find(t => t.key === key)
 }
 
 /** Whether the session's model id (`claude-opus-5-5`, `opus`) is already the tier's model family. */
@@ -102,18 +104,18 @@ export function isOnTier(current: string, tier: Tier): boolean {
   return current.toLowerCase().includes(family)
 }
 
-export type ModeSet = { label: string; isAutopilot: boolean; isOwnership: boolean }
+export type ModeSet = { key: string; label: string; isAutopilot: boolean; isOwnership: boolean }
 
 // Read by the classifier: autopilot fits work the person leaves running; ownership fits work that wants redesign.
 export const MODE_SETS: readonly ModeSet[] = [
-  { label: 'interactive: the person is present and wants a scoped change', isAutopilot: false, isOwnership: false },
-  { label: 'unattended: the person will be away, or the work is long and fully specified', isAutopilot: true, isOwnership: false },
-  { label: 'redesign: a fresh project, a rewrite or a refactor where reshaping existing code is wanted', isAutopilot: false, isOwnership: true },
-  { label: 'unattended redesign: a fresh project or large refactor left to run while the person is away', isAutopilot: true, isOwnership: true },
+  { key: 'interactive', label: 'the person is present and wants a scoped change', isAutopilot: false, isOwnership: false },
+  { key: 'unattended', label: 'the person will be away, or the work is long and fully specified', isAutopilot: true, isOwnership: false },
+  { key: 'redesign', label: 'a fresh project, a rewrite or a refactor where reshaping existing code is wanted', isAutopilot: false, isOwnership: true },
+  { key: 'unattended-redesign', label: 'a fresh project or large refactor left to run while the person is away', isAutopilot: true, isOwnership: true },
 ]
 
-export function modeSetFor(label: string | undefined): ModeSet | undefined {
-  return MODE_SETS.find(m => m.label === label)
+export function modeSetFor(key: string | undefined): ModeSet | undefined {
+  return MODE_SETS.find(m => m.key === key)
 }
 
 const base = (p: unknown) => (typeof p === 'string' ? p.split(/[\\/]/).filter(Boolean).slice(-2).join('/') : '')
@@ -177,4 +179,9 @@ const SCRATCH =
 /** Whether a file the agent created looks like a scratch or backup copy that should not stay in the project. */
 export function isScratch(path: string): boolean {
   return SCRATCH.test(path)
+}
+
+/** The text a classifier reads: the task, then each category's name and what belongs in it. */
+export function choicesText(task: string, items: readonly { key: string; label: string }[]): string {
+  return `${task}\n\nCategories:\n${items.map(i => `${i.key}: ${i.label}`).join('\n')}`
 }

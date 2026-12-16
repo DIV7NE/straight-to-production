@@ -2,7 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
 import type { AgentCard, RouterMode, Signals, Task, TaskStatus, TestState } from '../types'
-import { MODE_SETS, TIERS, describeStep, isScratch, formatDuration, formatTokens, isOnTier, isPlumbing, prettyModel, isSource, isTestCommand, modeSetFor, parseBrief, riskOf, signalsIn, tierFor } from './rules'
+import { MODE_SETS, TIERS, choicesText, describeStep, isScratch, formatDuration, formatTokens, isOnTier, isPlumbing, prettyModel, isSource, isTestCommand, modeSetFor, parseBrief, riskOf, signalsIn, tierFor } from './rules'
 import type { ModeSet } from './rules'
 import { BAR_COLORS, BAR_H, barCells, barSvg } from './bar'
 import { CARD_BAR, CRITTER_H, CRITTER_W, cardBarSvg, critterSvg } from './art'
@@ -235,8 +235,8 @@ export const register: Register = (on, options) => {
       const goal = (await read($, brief))?.goal
       const task = `Task: ${clip(e.text, 2000)}${goal ? `\nProject goal: ${goal}` : ''}`
       const [tierLabel, modeLabel] = await Promise.all([
-        $.model.classify(task, TIERS.map(t => t.label), { model: 'haiku' }).catch(() => undefined),
-        $.model.classify(task, MODE_SETS.map(m => m.label), { model: 'haiku' }).catch(() => undefined),
+        $.model.classify(choicesText(task, TIERS), TIERS.map(t => t.key), { model: 'haiku' }).catch(() => undefined),
+        $.model.classify(choicesText(task, MODE_SETS), MODE_SETS.map(m => m.key), { model: 'haiku' }).catch(() => undefined),
       ])
       await applyModes($, mode, modeSetFor(modeLabel))
       const found = tierFor(tierLabel)
