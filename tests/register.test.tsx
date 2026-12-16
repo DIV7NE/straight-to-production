@@ -312,3 +312,30 @@ test('auto mode keeps the model once the conversation is large, since a switch r
   expect(await bandText($, 'terminal')).toContain('router auto: sonnet · medium')
   expect(toasts.at(-1)).toContain('fable · high fits this task, but switching now would rebuild the cache')
 })
+
+test('a /model switch wins over the auto pick', async ($, on) => {
+  const seen: string[] = []
+  rig(on, {})
+  on('store.get', async () => ({ value: 'auto' }) as never)
+  on('model.classify', async ($, e) => ({ value: (e as { labels: readonly string[] }).labels[1] }) as never)
+  on('ui.toast', async () => ({ value: undefined }) as never)
+  on('session.usage', async () => ({ value: { startedAt: 0, context: { window: 200000, tokens: 1000 }, rateLimits: [] } }) as never)
+  on('prompt.submit', async ($, e) => ({ text: (e as { text: string }).text }) as never)
+  on('turn.step', async function* ($, e) {
+    seen.push((e as { model: string }).model)
+    return { turnId: 't', index: 0, answer: '', stopReason: 'end_turn', usage: null, toolUses: [] } as never
+  })
+  await $.session.start({ cwd: '/proj', surface: 'terminal', isInteractive: true })
+  const step = async (model: string) => {
+    const s = $.turn.step({ turnId: 't', index: 0, model, messageCount: 1 })
+    for await (const _ of s) void _
+  }
+  await step('claude-fable-5-2')
+  await $.prompt.submit({ text: LONG_PROMPT, origin: { kind: 'composer' }, wait: false })
+  await step('claude-fable-5-2')
+  // The person types /model opus: the session's own model changes, and that choice holds.
+  await step('claude-opus-5-5')
+  await step('claude-opus-5-5')
+  expect(seen).toEqual(['claude-fable-5-2', 'sonnet', 'claude-opus-5-5', 'claude-opus-5-5'])
+  expect(await bandText($, 'terminal')).toContain('router auto: held by /model')
+})

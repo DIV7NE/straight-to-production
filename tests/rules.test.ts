@@ -98,3 +98,37 @@ test('tokens and durations are formatted for the panel', async () => {
   expect(formatDuration(577_000)).toBe('9:37')
   expect(formatDuration(3_725_000)).toBe('1:02:05')
 })
+
+test('Windows and alias deletes, bare recursive rm and plus-sign force pushes are flagged', async () => {
+  for (const command of [
+    'del /s /q C:\\Users\\me',
+    'erase /S /Q D:\\',
+    'rd /s /q C:\\data',
+    'rmdir /S ..\\other',
+    'rm -r -fo C:\\Users\\me',
+    'ri -Recurse ~\\stuff',
+    'Remove-Item -rec -fo C:\\temp',
+    'rm -r /var/lib',
+    'git push origin +main',
+    'git push -uf origin main',
+  ]) {
+    expect(riskOf(command), command).toBeDefined()
+  }
+  for (const command of ['rd /s /q .\\dist', 'del /s build\\obj', 'rm -r node_modules', 'git push -u origin main', 'git push --follow-tags origin main', 'git push origin main:main']) {
+    expect(riskOf(command), command).toBeUndefined()
+  }
+})
+
+test('only a command whose exit status is the test run counts as a test result', async () => {
+  for (const command of ['npm test', 'cd app && npm test', 'npm test 2>&1', 'cargo test --all']) {
+    expect(isTestCommand(command), command).toBe(true)
+  }
+  for (const command of ['npm test | tail -5', 'npm test || true', 'npm test; true', 'echo npm test', 'grep pytest notes.md', 'npm test -- --passWithNoTests', 'npm test || exit 0']) {
+    expect(isTestCommand(command), command).toBe(false)
+  }
+})
+
+test('PowerShell -Force alone is not read as a recursive delete', async () => {
+  expect(riskOf('Remove-Item -Force C:\\temp\\one.txt')).toBeUndefined()
+  expect(riskOf('rm -f /tmp/one.txt')).toBeUndefined()
+})

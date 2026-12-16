@@ -62,6 +62,9 @@ const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, n - 1)}…`
 let core = ''
 let continues = 0
 let currentModel = ''
+// The session model auto routing started from, and whether the person has since overridden it with /model.
+let routedFrom = ''
+let isHeldByPerson = false
 
 async function briefPath($: EngineInterface) {
   return `${await $.session.cwd()}/.stpx/brief.md`
@@ -165,6 +168,8 @@ export const register: Register = (on, options) => {
 
   on('session.end', async ($, e, next) => {
     if (e.reason === 'clear') {
+      isHeldByPerson = false
+      routedFrom = ''
       await update($, tasks, () => [])
       await update($, tests, () => 'none')
       await update($, signals, () => ({ todo: 0, debug: 0, emptyCatch: 0 }))
@@ -192,7 +197,9 @@ export const register: Register = (on, options) => {
     // Only a message from a person starts a fresh budget; the engine's own re-prompts do not.
     const isFromPerson = HUMAN_ORIGINS.has(e.origin.kind)
     if (isFromPerson) continues = 0
-    const mode = await read($, router)
+    // While the person's /model choice holds, auto routing only suggests.
+    const stored = await read($, router)
+    const mode = stored === 'auto' && isHeldByPerson ? 'suggest' : stored
     const previous = await read($, pick)
     // A short follow-up ("ok, do it") belongs to the task already routed, so it keeps that pick.
     const isFollowUp = previous !== null && e.text.trim().length < 80
@@ -231,8 +238,18 @@ export const register: Register = (on, options) => {
   // It also reads the plan from each response's tool calls: a planner such as helper-desk answers its own
   // tool before the call reaches this plugin's tool.call hook, but every call passes through here.
   on('turn.step', async function* ($, e, next) {
+    const isAuto = !e.agentId && !isHeldByPerson && (await read($, router)) === 'auto'
+    const picked = isAuto ? await read($, pick) : null
+    if (picked && !e.agentId) {
+      // The session's own model only changes when the person runs /model; their choice outranks the router's.
+      if (!routedFrom) routedFrom = e.model
+      else if (e.model !== routedFrom) {
+        isHeldByPerson = true
+        $.ui.toast('stpx: you switched with /model, so auto routing waits until you press the router button')
+      }
+    }
     if (!e.agentId) currentModel = e.model
-    const chosen = e.agentId ? null : (await read($, router)) === 'auto' ? await read($, pick) : null
+    const chosen = isHeldByPerson ? null : picked
     const r = yield* next(chosen ? { ...e, model: chosen.model, ...(chosen.effort ? { effort: chosen.effort } : {}) } : e)
     if (!e.agentId) {
       for (const use of r.toolUses) {
@@ -486,7 +503,8 @@ export const register: Register = (on, options) => {
     const testMark = { none: ['tests ◌', 'gray'], pass: ['tests ✓', 'green'], fail: ['tests ✗', 'red'], stale: ['tests ~', 'yellow'] }[t] as [string, string]
     const flags = signalCount(s)
     const tier = b?.bar === 'production' || b?.bar === 'prod' ? 'PROD' : b?.bar === 'mvp' ? 'MVP' : ''
-    const routeLabel = mode === 'off' ? 'router off' : `router ${mode}${chosen ? `: ${chosen.name}` : ''}`
+    const routeLabel =
+      mode === 'off' ? 'router off' : mode === 'auto' && isHeldByPerson ? 'router auto: held by /model' : `router ${mode}${chosen ? `: ${chosen.name}` : ''}`
     const chip = (key: string, text: string, color?: string) => (
       <Box key={key} flexShrink={0}>
         <Text color={color}>{text}</Text>
@@ -509,6 +527,8 @@ export const register: Register = (on, options) => {
           label={routeLabel}
           onPress={async () => {
             const nextMode = NEXT_MODE[mode]
+            isHeldByPerson = false
+            routedFrom = ''
             await update($, router, () => nextMode)
             await $.store.set('router', nextMode)
           }}

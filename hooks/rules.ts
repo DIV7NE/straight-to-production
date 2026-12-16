@@ -13,12 +13,18 @@ export function parseBrief(text: string): Brief {
 type Risk = { pattern: RegExp; why: string }
 
 // A recursive delete is only flagged when it reaches outside the project: root, home, parent or a drive.
-const WIDE_TARGET = String.raw`(\s|=|['"])(\/|~|\.\.|\$HOME|\$env:USERPROFILE|[A-Za-z]:[\\/]|\*)`
+// A lone slash counts as the root only when it is not a cmd switch such as /s or /q.
+const WIDE_TARGET = String.raw`(\s|=|['"])(\/(?![a-zA-Z]{1,2}(\s|$))|~|\.\.|\$HOME|\$env:USERPROFILE|[A-Za-z]:[\\/]|\*)`
+
+// Every shell's recursive delete: rm and its PowerShell aliases, cmd's del/erase/rd/rmdir, Remove-Item.
+const DELETE = String.raw`\b(rm|ri|rd|rmdir|del|erase|Remove-Item)\b`
+// rm's short-flag clusters use only these letters, so PowerShell's -Force does not read as -r.
+const RECURSIVE = String.raw`(?=[^;&|]*\s(-[fivdI]*r[fivdI]*\b|-rec\w*\b|--recursive\b|\/s\b))`
 
 const RISKS: Risk[] = [
-  { pattern: new RegExp(String.raw`\brm\s+(-\w*r\w*f\w*|-\w*f\w*r\w*|(-r|-f|--recursive|--force)\s+(-r|-f|--recursive|--force))\b[^;&|]*` + WIDE_TARGET), why: 'recursive delete outside the project' },
-  { pattern: new RegExp(String.raw`\bRemove-Item\b(?=[^;|]*-Recurse)[^;|]*` + WIDE_TARGET, 'i'), why: 'recursive delete outside the project' },
-  { pattern: /\bgit\s+push\b[^;&|]*\s(--force(?!-with-lease)\b|-f\b)/, why: 'force push rewrites shared history' },
+  { pattern: new RegExp(DELETE + RECURSIVE + String.raw`[^;&|]*` + WIDE_TARGET, 'i'), why: 'recursive delete outside the project' },
+  // --force, a short-flag cluster holding f (-f, -uf), or a +refspec all overwrite the remote branch.
+  { pattern: /\bgit\s+push\b[^;&|]*\s(--force(?!-with-lease)\b|-[a-zA-Z]*f[a-zA-Z]*\b|\+[\w./-])/, why: 'force push rewrites shared history' },
   { pattern: /\bgit\s+reset\s+[^;&|]*--hard\b/, why: 'discards uncommitted work' },
   { pattern: /\bgit\s+clean\s+[^;&|]*-\w*f/, why: 'deletes untracked files' },
   { pattern: /\b(mkfs(\.\w+)?|diskpart|Format-Volume|Clear-Disk|Remove-Partition|Initialize-Disk)\b/i, why: 'formats or repartitions a disk' },
@@ -35,8 +41,14 @@ export function riskOf(command: string): string | undefined {
 const TEST_COMMAND =
   /\b((npm|pnpm|yarn|bun)\s+(run\s+)?test|pytest|vitest|jest|cargo\s+(test|nextest)|go\s+test|dotnet\s+test|mvn\b[^;&|]*\btest|gradlew?\b[^;&|]*\btest|ctest|phpunit|rspec|mix\s+test|deno\s+test|claude\s+plugin\s+test)\b/
 
+/**
+ * Whether a shell command's exit status is a test run's verdict. The runner has to be the last command
+ * of the line, with no pipe or || after it, since either replaces its exit status with another program's.
+ */
 export function isTestCommand(command: string): boolean {
-  return TEST_COMMAND.test(command)
+  if (/\|/.test(command) || /--passWithNoTests\b/.test(command)) return false
+  const last = command.split(/;|&&/).pop()?.trim() ?? ''
+  return new RegExp(String.raw`^(\w+=\S*\s+)*(npx\s+)?` + TEST_COMMAND.source).test(last)
 }
 
 const SIGNALS: { key: keyof Signals; pattern: RegExp }[] = [

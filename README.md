@@ -23,11 +23,11 @@ Requires a Claude Code release with plugin hooks modules (developed against 2.1.
 
 - **autopilot**: for unattended runs. When the agent stops while done checks in the brief are still open, it is sent back with the open items named, up to three times, then stops and reports.
 - **ownership**: tells the agent to treat the project as its own and fix design problems at the root. This produces broader changes and more output, so it is off by default.
-- **router**: on each new task, two small-model calls pick the model and effort (Haiku for trivial work up to Fable for hard work) and whether autopilot or ownership fits. `suggest` only tells you, and only when your current model does not fit; `auto` switches. A change of model starts the prompt cache over, so once a conversation passes about 30k tokens of context, `auto` suggests instead of switching. Security research and reverse engineering go to Mythos only if you turn on the plugin's `mythos` setting, since it needs Mythos access; otherwise they go to Fable at max effort.
+- **router**: on each new task, two small-model calls pick the model and effort (Haiku for trivial work up to Fable for hard work) and whether autopilot or ownership fits. `suggest` only tells you, and only when your current model does not fit; `auto` switches. A change of model starts the prompt cache over, so once a conversation passes about 30k tokens of context, `auto` suggests instead of switching. If you pick a model yourself with `/model`, auto routing holds off until you press the router button again. Security research and reverse engineering go to Mythos only if you turn on the plugin's `mythos` setting, since it needs Mythos access; otherwise they go to Fable at max effort.
 
 **The agents panel.** A side pane opens with the first subagent of a chat: a card per subagent with its task, model and effort, tokens, time, last steps and a progress bar, under totals for chat cost, subagent tokens and time. The band's `agents` button reopens it.
 
-**The guard.** Commands that delete outside the project, force-push, hard-reset, format disks or drop database tables ask for your confirmation first, even when Bash is pre-approved.
+**The guard.** Commands that recursively delete outside the project (`rm -r`, PowerShell's `Remove-Item` and its `rm`/`ri`/`rd` aliases, cmd's `del /s` and `rd /s`), force-push, hard-reset, format disks or drop database tables ask for your confirmation first, even when Bash is pre-approved.
 
 ## Commands
 
