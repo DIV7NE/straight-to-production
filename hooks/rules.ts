@@ -169,3 +169,12 @@ export function prettyModel(id: string): string {
 
 /** Tools a subagent calls to hand its result back; plumbing, not a step worth showing. */
 export const isPlumbing = (tool: string) => /SubagentHandback|StructuredOutput/.test(tool)
+
+// Names that mark a file as a leftover rather than part of the project.
+const SCRATCH =
+  /(^|[\\/])(tmp|temp|scratch|debug|test[-_]?output|untitled)([-_.\d][^\\/]*)?\.[a-z0-9]+$|(^|[\\/])[^\\/]*[-_.](old|copy|backup|bak|orig|tmp|v\d+|draft)\.[a-z0-9]+$|\.(bak|orig|tmp|log|swp)$/i
+
+/** Whether a file the agent created looks like a scratch or backup copy that should not stay in the project. */
+export function isScratch(path: string): boolean {
+  return SCRATCH.test(path)
+}

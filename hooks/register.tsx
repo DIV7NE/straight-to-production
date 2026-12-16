@@ -2,7 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
 import type { AgentCard, RouterMode, Signals, Task, TaskStatus, TestState } from '../types'
-import { MODE_SETS, TIERS, describeStep, formatDuration, formatTokens, isOnTier, isPlumbing, prettyModel, isSource, isTestCommand, modeSetFor, parseBrief, riskOf, signalsIn, tierFor } from './rules'
+import { MODE_SETS, TIERS, describeStep, isScratch, formatDuration, formatTokens, isOnTier, isPlumbing, prettyModel, isSource, isTestCommand, modeSetFor, parseBrief, riskOf, signalsIn, tierFor } from './rules'
 import type { ModeSet } from './rules'
 import { BAR_COLORS, BAR_H, barCells, barSvg } from './bar'
 import { CARD_BAR, CRITTER_H, CRITTER_W, cardBarSvg, critterSvg } from './art'
@@ -16,9 +16,31 @@ const isOwnership = atom({ plugin: 'stpx', key: 'isOwnership' } as const, false)
 const isDetailed = atom({ plugin: 'stpx', key: 'isDetailed' } as const, false)
 const isBarHidden = atom({ plugin: 'stpx', key: 'isBarHidden' } as const, false)
 const agents = atom({ plugin: 'stpx', key: 'agents' } as const, [])
+// Files the agent created in the project this session, relative to its root, for the hygiene check.
+const created = atom({ plugin: 'stpx', key: 'created' } as const, [])
 const PANE = 'stpx-agents'
 const MAX_CARDS = 40
 const CARD_COLORS = ['#d97757', '#14b8a6', '#eab308', '#22c55e', '#3b82f6', '#ec4899'] as const
+
+/** Records a file the agent created inside the project, as a path relative to the project root. */
+async function noteCreated($: EngineInterface, path: string) {
+  const root = (await $.session.cwd()).replace(/\\/g, '/').replace(/\/$/, '')
+  const file = path.replace(/\\/g, '/')
+  if (!file.toLowerCase().startsWith(`${root.toLowerCase()}/`)) return
+  const rel = file.slice(root.length + 1)
+  if (rel.startsWith('.stpx/')) return
+  await update($, created, list => (list.includes(rel) ? list : [...list, rel]))
+}
+
+/** The scratch-looking files the agent created that are still on disk. */
+async function scratchLeft($: EngineInterface) {
+  const root = await $.session.cwd()
+  const left: string[] = []
+  for (const rel of (await read($, created)).filter(isScratch)) {
+    if (await $.fs.exists(`${root}/${rel}`).catch(() => false)) left.push(rel)
+  }
+  return left
+}
 
 /** Logs a subagent's tool call on its card: the last three steps and a count. */
 async function noteStep($: EngineInterface, agentId: string, line: string) {
@@ -65,6 +87,7 @@ let currentModel = ''
 // The session model auto routing started from, and whether the person has since overridden it with /model.
 let routedFrom = ''
 let isHeldByPerson = false
+let hygieneNudged = false
 
 async function briefPath($: EngineInterface) {
   return `${await $.session.cwd()}/.stpx/brief.md`
@@ -171,6 +194,7 @@ export const register: Register = (on, options) => {
       isHeldByPerson = false
       routedFrom = ''
       await update($, tasks, () => [])
+      await update($, created, () => [])
       await update($, tests, () => 'none')
       await update($, signals, () => ({ todo: 0, debug: 0, emptyCatch: 0 }))
     }
@@ -196,7 +220,10 @@ export const register: Register = (on, options) => {
   on('prompt.submit', async ($, e, next) => {
     // Only a message from a person starts a fresh budget; the engine's own re-prompts do not.
     const isFromPerson = HUMAN_ORIGINS.has(e.origin.kind)
-    if (isFromPerson) continues = 0
+    if (isFromPerson) {
+      continues = 0
+      hygieneNudged = false
+    }
     // While the person's /model choice holds, auto routing only suggests.
     const stored = await read($, router)
     const mode = stored === 'auto' && isHeldByPerson ? 'suggest' : stored
@@ -270,7 +297,10 @@ export const register: Register = (on, options) => {
   }
 
   on('tool.call', async ($, e, next) => {
+    const target = e.tool === 'Write' ? (e as unknown as { file_path?: unknown }).file_path : undefined
+    const isNewFile = typeof target === 'string' && !(await $.fs.exists(target).catch(() => true))
     const r = await next(e)
+    if (isNewFile && r.deny === undefined && !r.isError) await noteCreated($, target)
     const args = e as unknown as Record<string, unknown>
     if (e.agentId) {
       if (r.deny === undefined && !isPlumbing(e.tool)) await noteStep($, e.agentId, describeStep(e.tool, args))
@@ -299,7 +329,21 @@ export const register: Register = (on, options) => {
   // Autopilot: a stop with done checks still open sends the agent back, a bounded number of times.
   on('classic.Stop', async ($, e, next) => {
     const r = await next(e)
-    if (r.block || !(await read($, isAutopilot))) return r
+    if (r.block) return r
+    // Hygiene, once per prompt: scratch or backup files the agent created should not outlive the task.
+    if (!hygieneNudged) {
+      const left = await scratchLeft($)
+      if (left.length > 0) {
+        hygieneNudged = true
+        return {
+          ...r,
+          block:
+            `stpx hygiene: you created these files, and they look like scratch or backup copies:\n${left.map(f => `- ${f}`).join('\n')}\n` +
+            'Delete the ones that were only for a one-off check. Keep any that belong in the project and say in one line why.',
+        }
+      }
+    }
+    if (!(await read($, isAutopilot))) return r
     // Read the file again: a box ticked through the shell or by the person never passed through tool.call.
     await loadBrief($)
     const open = ((await read($, brief))?.done ?? []).filter(d => !d.isDone)
@@ -502,6 +546,7 @@ export const register: Register = (on, options) => {
 
     const testMark = { none: ['tests ◌', 'gray'], pass: ['tests ✓', 'green'], fail: ['tests ✗', 'red'], stale: ['tests ~', 'yellow'] }[t] as [string, string]
     const flags = signalCount(s)
+    const made = await read($, created)
     const tier = b?.bar === 'production' || b?.bar === 'prod' ? 'PROD' : b?.bar === 'mvp' ? 'MVP' : ''
     const routeLabel =
       mode === 'off' ? 'router off' : mode === 'auto' && isHeldByPerson ? 'router auto: held by /model' : `router ${mode}${chosen ? `: ${chosen.name}` : ''}`
@@ -519,6 +564,7 @@ export const register: Register = (on, options) => {
         {isTasks && checks.length > 0 ? chip('checks', `done ${checked}/${checks.length}`, checked === checks.length ? 'green' : undefined) : null}
         {chip('tests', testMark[0], testMark[1])}
         {flags > 0 ? chip('flags', `⚠ ${flags} leftovers`, 'yellow') : null}
+        {made.length > 0 ? chip('created', `+${made.length} new file${made.length === 1 ? '' : 's'}`, made.some(isScratch) ? 'yellow' : undefined) : null}
         <Button key="autopilot" plain label={autopilot ? 'autopilot on' : 'autopilot off'} onPress={() => update($, isAutopilot, v => !v)} />
         <Button key="ownership" plain label={ownership ? 'ownership on' : 'ownership off'} onPress={() => update($, isOwnership, v => !v)} />
         <Button
@@ -544,6 +590,9 @@ export const register: Register = (on, options) => {
           <Text key={`c${i}`} color={c.isDone ? 'green' : undefined}>
             {`${c.isDone ? '✓' : '○'} ${clip(c.text, 90)}`}
           </Text>
+        ))}
+        {made.slice(0, 8).map((f, i) => (
+          <Text key={`f${i}`} color={isScratch(f) ? 'yellow' : undefined} dimColor={!isScratch(f)}>{`${isScratch(f) ? '⚠' : '+'} ${f}`}</Text>
         ))}
         {flags > 0 ? <Text color="yellow">{`leftovers: ${s.todo} TODO or placeholder, ${s.debug} debug output, ${s.emptyCatch} empty catch`}</Text> : null}
       </Box>

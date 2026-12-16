@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { TIERS, describeStep, formatDuration, formatTokens, isOnTier, isPlumbing, prettyModel, isSource, isTestCommand, parseBrief, riskOf, signalsIn } from '../hooks/rules'
+import { TIERS, isScratch, describeStep, formatDuration, formatTokens, isOnTier, isPlumbing, prettyModel, isSource, isTestCommand, parseBrief, riskOf, signalsIn } from '../hooks/rules'
 
 test('destructive commands that reach outside the project are flagged', async () => {
   for (const command of [
@@ -131,4 +131,13 @@ test('only a command whose exit status is the test run counts as a test result',
 test('PowerShell -Force alone is not read as a recursive delete', async () => {
   expect(riskOf('Remove-Item -Force C:\\temp\\one.txt')).toBeUndefined()
   expect(riskOf('rm -f /tmp/one.txt')).toBeUndefined()
+})
+
+test('scratch and backup copies are told apart from project files', async () => {
+  for (const path of ['src/tmp_check.py', 'scratch.js', 'debug-output.txt', 'src/app_old.ts', 'src/app-copy.tsx', 'config.json.bak', 'parser_v2.go', 'notes.orig', 'run.log', 'C:\\p\\temp_test.ps1']) {
+    expect(isScratch(path), path).toBe(true)
+  }
+  for (const path of ['src/app.ts', 'src/template.ts', 'docs/debugging.md', 'src/oldest-first.ts', 'tests/app.test.ts', 'src/v2/api.ts', 'CHANGELOG.md']) {
+    expect(isScratch(path), path).toBe(false)
+  }
 })

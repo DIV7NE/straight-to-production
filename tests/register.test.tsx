@@ -339,3 +339,44 @@ test('a /model switch wins over the auto pick', async ($, on) => {
   expect(seen).toEqual(['claude-fable-5-2', 'sonnet', 'claude-opus-5-5', 'claude-opus-5-5'])
   expect(await bandText($, 'terminal')).toContain('router auto: held by /model')
 })
+
+for (const surface of ['terminal', 'desktop'] as const) {
+  test(`scratch files the agent creates are named at the stop, once per prompt (${surface})`, async ($, on) => {
+    // Keyed by path ending: on Windows the engine resolves /proj to a drive path before asking.
+    const disk = new Set<string>(['src/app.ts'])
+    const onDisk = (p: string) => [...disk].some(d => p.replace(/\\/g, '/').endsWith(`/${d}`))
+    on('session.start', async ($, e) => ({ cwd: e.cwd }) as never)
+    on('session.cwd', async () => ({ value: '/proj' }) as never)
+    on('fs.exists', async ($, e) => ({ value: onDisk((e as { path: string }).path) }) as never)
+    on('fs.read', async () => ({ value: 'core text' }) as never)
+    on('tool.call', async ($, e) => {
+      const p = (e as { file_path?: string }).file_path
+      if (p) disk.add(p.replace(/^\/proj\//, ''))
+      return { result: 'ok' } as never
+    })
+    on('classic.Stop', async () => ({}) as never)
+    on('prompt.submit', async ($, e) => ({ text: (e as { text: string }).text }) as never)
+    on('ui.render', async ($, e) => {
+      const { Box } = $.ui.resolve(e)
+      return (<Box />) as never
+    })
+    await $.session.start({ cwd: '/proj', surface, isInteractive: true })
+
+    await $.tool.call({ tool: 'Write', file_path: '/proj/src/app.ts', content: 'x' } as never)
+    await $.tool.call({ tool: 'Write', file_path: '/proj/src/parser.ts', content: 'x' } as never)
+    await $.tool.call({ tool: 'Write', file_path: '/proj/tmp_check.py', content: 'x' } as never)
+    expect(await bandText($, surface)).toContain('+2 new files')
+
+    const first = await $.classic.Stop({ stop_hook_active: false })
+    expect(first.block).toContain('- tmp_check.py')
+    expect(first.block).not.toContain('parser.ts')
+    expect((await $.classic.Stop({ stop_hook_active: true })).block).toBeUndefined()
+
+    await $.prompt.submit({ text: 'continue', origin: { kind: 'composer' }, wait: false })
+    expect((await $.classic.Stop({ stop_hook_active: false })).block).toContain('tmp_check.py')
+
+    disk.delete('tmp_check.py')
+    await $.prompt.submit({ text: 'again', origin: { kind: 'composer' }, wait: false })
+    expect((await $.classic.Stop({ stop_hook_active: false })).block).toBeUndefined()
+  })
+}

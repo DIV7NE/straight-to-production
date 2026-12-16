@@ -27,6 +27,8 @@ Requires a Claude Code release with plugin hooks modules (developed against 2.1.
 
 **The agents panel.** A side pane opens with the first subagent of a chat: a card per subagent with its task, model and effort, tokens, time, last steps and a progress bar, under totals for chat cost, subagent tokens and time. The band's `agents` button reopens it.
 
+**Project hygiene.** The band counts the files the agent created. When it stops while a file it created looks like scratch or a backup copy (`tmp_`, `debug`, `_old`, `-copy`, `v2`, `.bak`, `.log` and similar), it is sent back once per prompt to delete it or say why it belongs. The guidance also asks for the smallest change that reaches the goal, and after a sizeable change the agent offers to run `/simplify` in a separate session.
+
 **The guard.** Commands that recursively delete outside the project (`rm -r`, PowerShell's `Remove-Item` and its `rm`/`ri`/`rd` aliases, cmd's `del /s` and `rd /s`), force-push, hard-reset, format disks or drop database tables ask for your confirmation first, even when Bash is pre-approved.
 
 ## Commands

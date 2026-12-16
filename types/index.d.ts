@@ -23,6 +23,7 @@ declare module 'claude-code' {
       router: RouterMode
       pick: RoutePick | null
       agents: AgentCard[]
+      created: string[]
     }
   }
 }
