@@ -13,9 +13,12 @@ test('a file being written shows its newest lines under their own numbers', () =
   const content = Array.from({ length: 50 }, (_, i) => `line ${i + 1}`).join('\n')
   const entry = entryFor('t1', 'Write', { file_path: '/p/a.ts', content }, 'writing')
   expect(entry.startLine).toBe(21)
-  expect(entry.hidden).toBe(20)
+  expect(entry.earlier).toBe(20)
   expect(entry.code.split('\n')[0]).toBe('line 21')
   expect(entry.code.endsWith('line 50')).toBe(true)
+  // Running and done keep the same lines, so nothing jumps when the last piece lands.
+  const running = entryFor('t1', 'Write', { file_path: '/p/a.ts', content }, 'running')
+  expect(finishEntry(running, 'Write', { structuredPatch: [] }, false)).toEqual({ ...entry, state: 'done' })
 })
 
 test('a finished edit becomes its diff, and a cut hunk counts only the lines kept', () => {

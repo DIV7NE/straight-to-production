@@ -162,6 +162,40 @@ for (const surface of ['terminal', 'desktop'] as const) {
   })
 }
 
+test("the band follows the desktop plan's short updates to its end", async ($, on) => {
+  rig(on, {})
+  let toolUses: { name: string; input: unknown }[] = []
+  on('turn.step', async function* () {
+    return { turnId: 't1', index: 0, answer: '', stopReason: 'tool_use', usage: null, toolUses } as never
+  })
+  await $.session.start({ cwd: '/proj', surface: 'terminal', isInteractive: true })
+  const bandAfter = async (input: unknown, name = 'mcp__ccd_turn__update_plan') => {
+    toolUses = [{ name, input }]
+    for await (const _ of $.turn.step({ turnId: 't1', index: 0, model: 'sonnet', messageCount: 1 })) void _
+    return bandText($, 'terminal')
+  }
+  const items = ['Read', 'Build', 'Test', 'Ship'].map((content, i) => ({ content, status: i === 0 ? 'in_progress' : 'pending' }))
+  expect(await bandAfter({ items })).toContain('0/4')
+
+  const advanced = await bandAfter({ advance: true })
+  expect(advanced).toContain('1/4')
+  expect(advanced).toContain('Now: Build')
+
+  // Out of order: the third step is done, the fourth starts, and Build goes back to waiting.
+  const jumped = await bandAfter({ done: [3], start: 4 })
+  expect(jumped).toContain('2/4')
+  expect(jumped).toContain('Now: Ship')
+
+  expect(await bandAfter({ recap: 'Shipped.' }, 'mcp__ccd_turn__wrap_up')).toContain('All steps done')
+})
+
+test('a file outside the project adds no leftovers', async ($, on) => {
+  rig(on, {})
+  await $.session.start({ cwd: '/proj', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'Write', file_path: '/tmp/demo.ts', content: 'x // TODO one' })
+  expect(await bandText($, 'terminal')).not.toContain('⚠')
+})
+
 test('a destructive command asks the person first, in Bash and PowerShell', async ($, on) => {
   rig(on, {})
   await $.session.start({ cwd: '/proj', surface: 'terminal', isInteractive: true })
@@ -604,4 +638,172 @@ test('an interrupted response leaves nothing marked as being written', async ($,
   const text = (await ui.find({ type: 'Box' }))?.text ?? ''
   await ui.unmount()
   expect(text).toContain('Code appears here')
+})
+
+test('the live view keeps up with small pieces, and redraws no faster than it rests', async ($, on) => {
+  let now = 1_000_000
+  on('clock.now', async () => ({ value: now }) as never)
+  rig(on, {})
+  on('ui.open', async () => ({ value: { isPlaced: true } }) as never)
+  let draws = 0
+  on('state.set', { plugin: 'stpx', key: 'writing' }, async ($, e, next) => {
+    draws++
+    return next(e)
+  })
+  on('turn.step', async function* () {
+    yield { kind: 'tool', index: 0, id: 'w1', name: 'Write' } as never
+    yield { kind: 'input', index: 0, json: '{"file_path":"/proj/a.ts","content":"' } as never
+    for (let i = 0; i < 10; i++) {
+      now += 50
+      yield { kind: 'input', index: 0, json: 'let a = 1\\n' } as never
+    }
+    // A burst with no time between its pieces.
+    for (let i = 0; i < 10; i++) yield { kind: 'input', index: 0, json: 'let b = 2\\n' } as never
+    return { turnId: 't', index: 0, answer: '', stopReason: 'tool_use', usage: null, toolUses: [] } as never
+  })
+  await $.session.start({ cwd: '/proj', surface: 'terminal', isInteractive: true })
+  for await (const _ of $.turn.step({ turnId: 't', index: 0, model: 'm', messageCount: 1 })) void _
+  expect(draws).toBe(11)
+})
+
+for (const surface of ['terminal', 'desktop'] as const) {
+  test(`the context map follows a file from read to edit, change and compaction (${surface})`, async ($, on) => {
+    mock.clock(on, { now: 1_000_000 })
+    const disk: Record<string, { text: string; mtimeMs: number }> = {
+      'D:/proj/src/app.ts': { text: 'let x = 1\n'.repeat(100), mtimeMs: 1 },
+      'D:/proj/src/util.ts': { text: 'y\n', mtimeMs: 1 },
+    }
+    const filled: string[] = []
+    on('session.root', async () => ({ value: 'D:/proj' }) as never)
+    on('fs.stat', async ($, e) => {
+      const f = disk[(e as { path: string }).path.replace(/\\/g, '/')]
+      if (!f) throw new Error('ENOENT')
+      return { value: { kind: 'file', size: f.text.length, mtimeMs: f.mtimeMs, isLink: false } } as never
+    })
+    on('fs.list', async () => ({ value: ['app.ts', 'util.ts', '.env'].map(name => ({ name, kind: 'file', size: 1, mtimeMs: 1, isLink: false })) }) as never)
+    on('session.usage', async () => ({
+      value: {
+        startedAt: 0,
+        rateLimits: [],
+        context: {
+          window: 200_000,
+          breakdown: {
+            categories: [{ id: 'system_prompt', name: 'System', tokens: 20_000, kind: 'used' }, { id: 'messages', name: 'Messages', tokens: 30_000, kind: 'used' }],
+            totalTokens: 50_000, rawMaxTokens: 200_000, percentage: 25, memoryFiles: [{ path: 'D:\\proj\\CLAUDE.md', type: 'Project', tokens: 1200 }],
+          },
+        },
+      },
+    }) as never)
+    on('prompt.fill', async ($, e) => {
+      filled.push((e as { text: string }).text)
+      return { isFilled: true } as never
+    })
+    on('prompt.submit', async ($, e) => ({ text: (e as { text: string }).text }) as never)
+    on('ui.open', async () => ({ value: { isPlaced: true } }) as never)
+    on('session.compact', async () => ({ messages: [{ role: 'user', text: 'summary', toolUses: [] }] }) as never)
+    on('tool.call', async ($, e) => {
+      if ((e as { tool: string }).tool !== 'Edit') return { result: { stdout: '', stderr: '', interrupted: false } } as never
+      disk['D:/proj/src/app.ts'] = { text: 'let x = 1\n'.repeat(102), mtimeMs: 2 }
+      return { result: { structuredPatch: [{ oldStart: 5, oldLines: 1, newStart: 5, newLines: 3, lines: [] }] } } as never
+    })
+    // Beneath the hooks above, so theirs answer first; it stands in for the rest of the engine.
+    on('session.cwd', async () => ({ value: 'D:/proj' }) as never)
+    on('session.start', async ($, e) => ({ cwd: e.cwd }) as never)
+    on('fs.exists', async () => ({ value: false }) as never)
+    on('fs.read', async ($, e) => ({ value: disk[(e as { path: string }).path.replace(/\\/g, '/')]?.text ?? 'core text' }) as never)
+    on('ui.invalidate', async () => ({ value: undefined }) as never)
+    on('ui.render', async ($, e) => {
+      const { Box } = $.ui.resolve(e)
+      return (<Box />) as never
+    })
+    await $.session.start({ cwd: 'D:/proj', surface, isInteractive: true })
+
+    const pane = async (press: string[] = []) => {
+      const ui = await $.ui.mount({ ...PANE_TARGET, surface } as never)
+      await ui.press({ key: 'tab-context' })
+      for (const key of press) await ui.press({ key })
+      const text = (await ui.find({ type: 'Box' }))?.text ?? ''
+      await ui.unmount()
+      return text
+    }
+    expect(await pane()).toContain('Files appear here')
+
+    await $.tool.call({ tool: 'Bash', command: 'sed -n 1,40p src/app.ts' })
+    const read = await pane()
+    expect(read).toContain('50k of 200k tokens')
+    expect(read).toContain('1–40 of 100')
+    expect(read).toContain('Not read: util.ts')
+    expect(read).toContain('CLAUDE.md')
+    const app = 'm:D:/proj/src/app.ts'
+    expect(await pane([`seen-${app}`, `rest-${app}`])).toContain('not seen: lines 41–100')
+    expect(filled).toEqual(['Read the rest of src/app.ts (lines 41–100).'])
+
+    // Two lines longer, and the ones known moved with it.
+    await $.tool.call({ tool: 'Edit', file_path: 'D:/proj/src/app.ts', old_string: 'a', new_string: 'b' } as never)
+    const edited = await pane()
+    expect(edited).toContain('app.ts ✎')
+    expect(edited).toContain('1–42 of 102')
+
+    disk['D:/proj/src/app.ts']!.mtimeMs = 3
+    await $.prompt.submit({ text: 'I changed it myself', origin: { kind: 'composer' }, wait: false })
+    expect(await pane()).toContain('1 file has changed since the agent read it')
+
+    await $.session.compact({ trigger: 'manual', messages: [{ role: 'user', text: 'all of it', toolUses: [] }] } as never)
+    const after = await pane()
+    expect(after).toContain('1 file was read before the chat was compacted')
+    expect(after).not.toContain('has changed since')
+  })
+}
+
+test('looks in a row share one card, and only the newest shows its text', async ($, on) => {
+  mock.clock(on, { now: 1_000_000 })
+  rig(on, {})
+  on('ui.open', async () => ({ value: { isPlaced: true } }) as never)
+  await $.session.start({ cwd: '/proj', surface: 'desktop', isInteractive: true })
+  for (const command of ['cat a.ts', 'cat b.ts', 'npm run build']) await $.tool.call({ tool: 'Bash', command, description: `Step ${command}` })
+  const ui = await $.ui.mount({ ...PANE_TARGET, surface: 'desktop' } as never)
+  const text = (await ui.find({ type: 'Box' }))?.text ?? ''
+  await ui.unmount()
+  expect(text).toContain('Looked at · 2 calls')
+  expect(text).toContain('Step cat a.ts')
+  expect(text).toContain('Running: Step npm run build')
+})
+
+test('Clear empties the tab in view and leaves the others and running work alone', async ($, on) => {
+  mock.clock(on, { now: 1_000_000 })
+  rig(on, {})
+  on('ui.open', async () => ({ value: { isPlaced: true } }) as never)
+  on('agent.list', async () => ({ value: [] }) as never)
+  on('session.usage', async () => ({ value: { startedAt: 0, rateLimits: [], context: { window: 200_000 } } }) as never)
+  on('session.root', async () => ({ value: '/proj' }) as never)
+  on('fs.list', async () => ({ value: [] }) as never)
+  on('fs.stat', async () => ({ value: { kind: 'file', size: 9, mtimeMs: 1, isLink: false } }) as never)
+  let spawned = 0
+  on('agent.spawn', async () => ({ agentId: `a${++spawned}`, model: 'claude-haiku-5-5' }) as never)
+  on('agent.report', async ($, e) => ({ text: (e as { text: string }).text }) as never)
+  await $.session.start({ cwd: '/proj', surface: 'desktop', isInteractive: true })
+  await $.tool.call({ tool: 'Write', file_path: '/proj/src/app.ts', content: 'let a = 1' } as never)
+  for (const description of ['Finished job', 'Running job']) await $.agent.spawn({ description, prompt: 'p', subagentType: 'Explore' } as never)
+  await $.agent.report({ agentId: 'a1', status: 'completed', text: 'ok' } as never)
+
+  const ui = await $.ui.mount({ ...PANE_TARGET, surface: 'desktop' } as never)
+  const shows = async (tab: string) => {
+    await ui.press({ key: `tab-${tab}` })
+    return (await ui.find({ type: 'Box' }))?.text ?? ''
+  }
+  expect(await shows('context')).toContain('app.ts')
+  await ui.press({ key: 'clear' })
+  expect(await shows('context')).toContain('Files appear here')
+  expect(await ui.find({ key: 'clear' })).toBeUndefined()
+
+  expect(await shows('live')).toContain('Writing src/app.ts')
+  await ui.press({ key: 'clear' })
+  expect(await shows('live')).toContain('Code appears here')
+
+  expect(await shows('agents')).toContain('Finished job')
+  await ui.press({ key: 'clear' })
+  const left = await shows('agents')
+  expect(left).not.toContain('Finished job')
+  expect(left).toContain('Running job')
+  await ui.unmount()
 })
