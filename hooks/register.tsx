@@ -1,12 +1,14 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { AgentCard, LiveEntry, RouterMode, Signals, Task, TaskStatus, TestState } from '../types'
+import type { AgentCard, FileSeen, LiveEntry, PaneView, RouterMode, Signals, Task, TaskStatus, TestState } from '../types'
 import { MODE_SETS, TIERS, agentTranscriptPath, choicesText, describeStep, parseTranscript, isScratch, formatDuration, formatTokens, isOnTier, isPlumbing, prettyModel, isSource, isTestCommand, modeSetFor, parseBrief, riskOf, signalsIn, tierFor } from './rules'
 import type { ChatLine, ModeSet } from './rules'
 import { entryFor, finishEntry, isLive, partialInput } from './live'
 import { BAR_COLORS, BAR_H, barCells, barSvg } from './bar'
-import { CARD_BAR, CRITTER_H, CRITTER_W, cardBarSvg, critterSvg } from './art'
+import { CARD_BAR, CRITTER_H, CRITTER_W, STRIP_H, cardBarSvg, critterSvg, sharesSvg, stripSvg } from './art'
+import { absolute, byFolder, entryOf, gapsText, hitsIn, isLookingOnly, linesIn, linesSeen, mergeEdit, mergeLooks, putFile, seenText, shellLooks } from './context'
+import type { Look } from './context'
 
 const brief = atom({ plugin: 'stpx', key: 'brief' } as const, null)
 const tasks = atom({ plugin: 'stpx', key: 'tasks' } as const, [])
@@ -32,12 +34,21 @@ const MIN_TIMED_MS = 500
 const writing = atom({ plugin: 'stpx', key: 'writing' } as const, [])
 const activity = atom({ plugin: 'stpx', key: 'activity' } as const, [])
 const paneView = atom({ plugin: 'stpx', key: 'paneView' } as const, 'live')
+// The files whose text the chat, or its subagents, has been given; and the one whose row is open on the map.
+const seen = atom({ plugin: 'stpx', key: 'seen' } as const, [])
+const openSeen = atom({ plugin: 'stpx', key: 'openSeen' } as const, '')
+const MAX_FILES = 200
+const MAX_ROWS = 60
+// A file over this is left off the map: counting its lines would cost more than the row tells.
+const MAX_COUNTED_BYTES = 2_000_000
+// Files one call may add; a wide search touches more, and tells little of each.
+const MAX_PER_CALL = 30
 // Whether the side panel has opened by itself this session; it does so once, so closing it sticks.
 const isPaneOffered = atom({ plugin: 'stpx', key: 'isPaneOffered' } as const, false)
 const MAX_ACTIVITY = 40
 const MAX_SHOWN = 12
-// How many characters of a call's arguments arrive between two redraws of the live view.
-const REDRAW_EVERY = 120
+// The rest between two redraws of the live view. A piece of a call's arguments arrives about every 50 ms.
+const REDRAW_MS = 40
 const PANE = 'stpx-agents'
 const MAX_CARDS = 40
 // How long a card the engine no longer lists may stay Working before it is drawn ended.
@@ -45,13 +56,17 @@ const LOST_AFTER_MS = 60_000
 const CHAT_TAIL_BYTES = 256 * 1024
 const CARD_COLORS = ['#d97757', '#14b8a6', '#eab308', '#22c55e', '#3b82f6', '#ec4899'] as const
 
-/** Records a file the agent created inside the project, as a path relative to the project root. */
-async function noteCreated($: EngineInterface, path: string) {
+/** A file's path relative to the project root, or undefined for one outside the project. */
+async function inProject($: EngineInterface, path: string) {
   const root = (await $.session.cwd()).replace(/\\/g, '/').replace(/\/$/, '')
   const file = path.replace(/\\/g, '/')
-  if (!file.toLowerCase().startsWith(`${root.toLowerCase()}/`)) return
-  const rel = file.slice(root.length + 1)
-  if (rel.startsWith('.stpx/')) return
+  return file.toLowerCase().startsWith(`${root.toLowerCase()}/`) ? file.slice(root.length + 1) : undefined
+}
+
+/** Records a file the agent created inside the project. */
+async function noteCreated($: EngineInterface, path: string) {
+  const rel = await inProject($, path)
+  if (!rel || rel.startsWith('.stpx/')) return
   await update($, created, list => (list.includes(rel) ? list : [...list, rel]))
 }
 
@@ -77,15 +92,77 @@ async function readAgentChat($: EngineInterface, agentId: string): Promise<ChatL
   return lines.length > 0 ? lines : 'Nothing in the transcript yet.'
 }
 
-async function openPane($: EngineInterface, view: 'live' | 'agents') {
+async function openPane($: EngineInterface, view: PaneView) {
   await update($, isPaneOffered, () => true)
   await update($, paneView, () => view)
   void $.ui.open({ id: PANE, title: 'stpx' }).catch(() => undefined)
 }
 
 /** Opens the side panel the first time there is something to show in it. */
-async function offerPane($: EngineInterface, view: 'live' | 'agents') {
+async function offerPane($: EngineInterface, view: PaneView) {
   if (!(await read($, isPaneOffered))) await openPane($, view)
+}
+
+/** A file's text and age on disk, or undefined for what is no countable text file. */
+async function onDisk($: EngineInterface, path: string) {
+  const stat = await $.fs.stat(path).catch(() => undefined)
+  if (stat?.kind !== 'file' || stat.size > MAX_COUNTED_BYTES) return undefined
+  const text = await $.fs.read(path).catch(() => undefined)
+  return text === undefined ? undefined : { path, mtimeMs: stat.mtimeMs, lines: linesIn(String(text)) }
+}
+
+/** Puts what a call showed of files on the map. */
+async function noteLooks($: EngineInterface, looks: readonly Look[], isAgents: boolean) {
+  const paths = [...new Set(looks.map(l => l.path))].slice(0, MAX_PER_CALL)
+  if (paths.length === 0) return
+  const found = (await Promise.all(paths.map(p => onDisk($, p)))).filter(f => f !== undefined)
+  if (found.length === 0) return
+  const at = await $.clock.now()
+  await update($, seen, list =>
+    found.reduce((all, f) => putFile(all, mergeLooks(entryOf(all, f.path, isAgents), { ...f, at, isAgents }, looks.filter(l => l.path === f.path))), list).slice(-MAX_FILES),
+  )
+}
+
+/** Marks the files this chat read whose text has changed on disk since, and drops those that are gone. */
+async function noteChanges($: EngineInterface) {
+  const files = (await read($, seen)).filter(f => !f.isAgents && !f.isChanged)
+  const now = await Promise.all(files.map(f => $.fs.stat(f.path).catch(() => undefined)))
+  const moved = new Map(files.map((f, i) => [f.path, now[i]?.kind === 'file' ? now[i]!.mtimeMs : 0] as const).filter(([, t], i) => t !== files[i]!.mtimeMs))
+  if (moved.size === 0) return
+  // An edit noted while this looked has set a newer time, so only the time that was compared may be marked.
+  const isMoved = (f: FileSeen) => !f.isAgents && moved.has(f.path) && files.some(x => x.path === f.path && x.mtimeMs === f.mtimeMs)
+  await update($, seen, list => list.filter(f => !(isMoved(f) && moved.get(f.path) === 0)).map(f => (isMoved(f) ? { ...f, isChanged: true } : f)))
+}
+
+/** Follows a finished call onto the map: what it read, searched, wrote or changed. */
+async function noteSeen($: EngineInterface, tool: string, args: Record<string, unknown>, result: unknown, isAgents: boolean) {
+  const r = (result ?? {}) as Record<string, unknown>
+  const cwd = await $.session.cwd()
+  if (tool === 'Read') {
+    const file = r.type === 'text' ? (r.file as { filePath?: unknown; startLine?: unknown; numLines?: unknown }) : undefined
+    const from = Number(file?.startLine) || 1
+    if (file) await noteLooks($, [{ path: absolute(String(file.filePath ?? args.file_path), cwd), from, to: from + Number(file.numLines ?? 0) - 1 }], isAgents)
+  } else if (tool === 'Grep') {
+    const only = typeof args.path === 'string' ? absolute(args.path, cwd) : undefined
+    const hits = r.mode === 'content' && typeof r.content === 'string' ? hitsIn(r.content, typeof r.cwd === 'string' ? r.cwd : cwd, only) : new Map()
+    await noteLooks($, [...hits].flatMap(([path, ranges]) => ranges.map(([from, to]: [number, number]) => ({ path, from, to, isSearch: true }))), isAgents)
+  } else if ((tool === 'Bash' || tool === 'PowerShell') && typeof args.command === 'string') {
+    const isPowerShell = tool === 'PowerShell'
+    if (typeof r.stdout === 'string' && !r.backgroundTaskId) {
+      const looks = shellLooks(args.command, r.stdout, cwd, isPowerShell)
+      // Of an output too long to hand over whole, the agent got a piece; which lines, the result does not say.
+      await noteLooks($, r.persistedOutputPath ? looks.map(l => ({ path: l.path, isSearch: true })) : looks, isAgents)
+    }
+    if (!isLookingOnly(args.command, isPowerShell)) await noteChanges($)
+  } else if (EDIT_TOOLS.has(tool)) {
+    const file = await onDisk($, absolute(String(args.file_path ?? args.notebook_path ?? ''), cwd))
+    if (!file) return
+    const hunks = tool !== 'Write' && Array.isArray(r.structuredPatch) ? r.structuredPatch : []
+    if (tool !== 'Write' && hunks.length === 0) return
+    const at = await $.clock.now()
+    await update($, seen, list => putFile(list, mergeEdit(entryOf(list, file.path, isAgents), { ...file, at, isAgents }, hunks)).slice(-MAX_FILES))
+    if (isAgents) await noteChanges($)
+  }
 }
 
 /** Logs a subagent's tool call on its card: the last three steps and a count. */
@@ -190,10 +267,23 @@ async function addSignals($: EngineInterface, args: Record<string, unknown>) {
   }))
 }
 
+/** A step forward in a plan already listed: `advance` ends the current step and starts the next; `done` and `start` name steps from 1. */
+function movePlan(list: Task[], args: Record<string, unknown>): Task[] {
+  const done = new Set(Array.isArray(args.done) ? args.done.map(n => Number(n) - 1) : [])
+  const isAdvance = args.advance === true
+  const ended = list.map((t, i): Task => (done.has(i) || (isAdvance && t.status === 'in_progress') ? { ...t, status: 'completed' } : t))
+  const start = typeof args.start === 'number' ? args.start - 1 : isAdvance ? ended.findIndex(t => t.status === 'pending') : -1
+  if (!ended[start]) return ended
+  return ended.map((t, i): Task => (i === start ? { ...t, status: 'in_progress' } : t.status === 'in_progress' ? { ...t, status: 'pending' } : t))
+}
+
 /** The plans this app's own planners keep: helper-desk's `plan` steps and the desktop task list's items. */
 async function mirrorPlan($: EngineInterface, args: Record<string, unknown>) {
   const rows = (Array.isArray(args.steps) ? args.steps : Array.isArray(args.items) ? args.items : null) as Record<string, unknown>[] | null
-  if (!rows) return
+  if (!rows) {
+    await setTasks($, list => movePlan(list, args))
+    return
+  }
   const next: Task[] = rows
     .map(x => ({ text: String(x.text ?? x.content ?? ''), status: isStatus(x.status) ? x.status : ('pending' as const) }))
     .filter(t => t.text)
@@ -234,7 +324,9 @@ async function shouldSwitch($: EngineInterface, name: string, contextTokens: num
   return answer === SWITCH_NOW || answer === SWITCH_ALWAYS
 }
 
-const PLANNERS =/^mcp__(helper-desk__plan|ccd_turn__update_plan)$/
+const PLANNERS = /^mcp__(helper-desk__plan|ccd_turn__update_plan)$/
+// The desktop app's end-of-turn call, which checks off its whole task list.
+const PLAN_END = 'mcp__ccd_turn__wrap_up'
 const HUMAN_ORIGINS = new Set(['composer', 'bridge', 'sdk', 'channel'])
 
 const signalCount = (s: Signals) => s.todo + s.debug + s.emptyCatch
@@ -261,6 +353,7 @@ export const register: Register = (on, options) => {
       await update($, speed, () => 0)
       await update($, writing, () => [])
       await update($, activity, () => [])
+      await update($, seen, () => [])
       await update($, signals, () => ({ todo: 0, debug: 0, emptyCatch: 0 }))
     }
     return next(e)
@@ -288,6 +381,8 @@ export const register: Register = (on, options) => {
     if (isFromPerson) {
       continues = 0
       hygieneNudged = false
+      // The person may have edited files since the last turn.
+      await noteChanges($)
     }
     // While the person's /model choice holds, auto routing only suggests.
     const stored = await read($, router)
@@ -344,7 +439,7 @@ export const register: Register = (on, options) => {
     const chosen = isHeldByPerson ? null : picked
     const stream = next(chosen ? { ...e, model: chosen.model, ...(chosen.effort ? { effort: chosen.effort } : {}) } : e)
     let startedAt: number | undefined
-    const calls = new Map<number, { id: string; name: string; json: string; drawn: number }>()
+    const calls = new Map<number, { id: string; name: string; json: string; drawnAt: number }>()
     const dropWriting = async () => {
       if ((await read($, writing)).some(w => w.agentId === e.agentId)) await update($, writing, list => list.filter(w => w.agentId !== e.agentId))
     }
@@ -355,17 +450,18 @@ export const register: Register = (on, options) => {
       for await (const chunk of stream) {
         if (!e.agentId) startedAt ??= await $.clock.now()
         yield chunk
-        if (chunk.kind === 'tool' && isLive(chunk.name)) calls.set(chunk.index, { id: chunk.id, name: chunk.name, json: '', drawn: 0 })
+        if (chunk.kind === 'tool' && isLive(chunk.name)) calls.set(chunk.index, { id: chunk.id, name: chunk.name, json: '', drawnAt: 0 })
         const call = chunk.kind === 'input' ? calls.get(chunk.index) : undefined
         if (!call || chunk.kind !== 'input') continue
         call.json += chunk.json
-        if (call.json.length - call.drawn < REDRAW_EVERY) continue
-        call.drawn = call.json.length
+        if ((await $.clock.now()) - call.drawnAt < REDRAW_MS) continue
         const input = partialInput(call.json)
         if (!input) continue
         const entry = entryFor(call.id, call.name, input, 'writing', e.agentId)
         await update($, writing, list => (list.some(w => w.id === entry.id) ? list.map(w => (w.id === entry.id ? entry : w)) : [...list, entry]))
         if (EDIT_TOOLS.has(call.name)) await offerPane($, 'live')
+        // Timed from the end of the redraw, so a slow one drops frames instead of falling behind the stream.
+        call.drawnAt = await $.clock.now()
       }
       isWhole = true
     } finally {
@@ -381,6 +477,7 @@ export const register: Register = (on, options) => {
       for (const use of r.toolUses) {
         const input = (use.input ?? {}) as Record<string, unknown>
         if (PLANNERS.test(use.name)) await mirrorPlan($, input)
+        else if (use.name === PLAN_END) await setTasks($, list => list.map(t => ({ ...t, status: 'completed' })))
         else if (use.name === 'TodoWrite') await mirrorTask($, 'TodoWrite', input, undefined)
       }
     }
@@ -411,6 +508,7 @@ export const register: Register = (on, options) => {
       await update($, activity, list => list.map(a => (a.id === ended.id ? ended : a)))
     }
     if (isNewFile && r.deny === undefined && !r.isError) await noteCreated($, target)
+    if (r.deny === undefined && !r.isError) await noteSeen($, e.tool, args, r.result, e.agentId !== undefined).catch(() => undefined)
     if (e.agentId) {
       if (r.deny === undefined && !isPlumbing(e.tool)) await noteStep($, e.agentId, describeStep(e.tool, args))
       return r
@@ -423,8 +521,10 @@ export const register: Register = (on, options) => {
         await loadBrief($)
         $.ui.invalidate('prompt.context')
       } else {
-        await addSignals($, args)
-        if (isSource(path)) await update($, tests, t => (t === 'pass' ? 'stale' : t))
+        // A scratch file outside the project is no leftover in it, and changes nothing its tests cover.
+        const isOurs = (await inProject($, path)) !== undefined
+        if (isOurs) await addSignals($, args)
+        if (isOurs && isSource(path)) await update($, tests, t => (t === 'pass' ? 'stale' : t))
       }
     } else if ((e.tool === 'Bash' || e.tool === 'PowerShell') && typeof args.command === 'string' && isTestCommand(args.command)) {
       const state: TestState = r.isError ? 'fail' : 'pass'
@@ -467,6 +567,15 @@ export const register: Register = (on, options) => {
     }
   }).catch(($, e, next) => next(e))
 
+  // After a compaction the chat holds a summary of what it had read, not the text.
+  on('session.compact', async ($, e, next) => {
+    const r = await next(e)
+    if (!e.agentId && e.trigger !== 'precompute' && !('skip' in r)) {
+      await update($, seen, list => list.map(f => (f.isAgents ? f : { ...f, isSummarized: true })))
+    }
+    return r
+  }).catch(($, e, next) => next(e))
+
   // The subagent panel: a card per subagent, opened the first time one starts.
   on('agent.spawn', async ($, e, next) => {
     const r = await next(e)
@@ -507,21 +616,49 @@ export const register: Register = (on, options) => {
     const { Box, Button, Code, Input, Progress, Text } = els
     const view = await read($, paneView)
     const known = await read($, agents)
-    const tab = (id: 'live' | 'agents', label: string) => (
+    const tab = (id: PaneView, label: string) => (
       <Button key={`tab-${id}`} plain onPress={() => update($, paneView, () => id)}>
         <Text bold={view === id} dimColor={view !== id} color={view === id ? BAR_COLORS.MID : undefined}>{label}</Text>
       </Button>
     )
+    // Clears the tab in view. Work still running stays, since its card would come back at its next step.
+    const canClear =
+      view === 'live' ? (await read($, activity)).some(a => a.state !== 'running') : view === 'context' ? (await read($, seen)).length > 0 : known.some(c => c.status !== 'running')
+    const clear = async () => {
+      if (view === 'live') await update($, activity, list => list.filter(a => a.state === 'running'))
+      else if (view === 'context') {
+        await update($, seen, () => [])
+        await update($, openSeen, () => '')
+      } else {
+        await update($, agents, cards => cards.filter(c => c.status === 'running'))
+        await update($, openAgent, () => null)
+        await update($, menuAgent, () => null)
+      }
+    }
     const tabs = (
-      <Box key="tabs" flexDirection="row" columnGap={2} marginBottom={1}>
-        {tab('live', 'Live code')}
-        {tab('agents', known.length > 0 ? `Agents · ${known.length}` : 'Agents')}
+      <Box key="tabs" flexDirection="row" justifyContent="space-between" marginBottom={1}>
+        <Box flexDirection="row" columnGap={2}>
+          {tab('live', 'Live code')}
+          {tab('context', 'Context')}
+          {tab('agents', known.length > 0 ? `Agents · ${known.length}` : 'Agents')}
+        </Box>
+        {canClear ? <Button key="clear" plain dimColor label="Clear" onPress={clear} /> : null}
       </Box>
     )
 
     if (view === 'live') {
       // Newest first: the engine owns the pane's scroll, so the top is the one place always in sight.
-      const shownCalls = [...(await read($, activity)), ...(await read($, writing))].slice(-MAX_SHOWN).reverse()
+      const ran = await read($, activity)
+      // A call that starts to run is in both lists for a moment.
+      const streaming = (await read($, writing)).filter(w => !ran.some(a => a.id === w.id))
+      const shownCalls = [...ran, ...streaming].slice(-MAX_SHOWN).reverse()
+      // Looks in a row by one agent share a card.
+      const groups: LiveEntry[][] = []
+      for (const a of shownCalls) {
+        const last = groups.at(-1)?.[0]
+        if (a.isLook && last?.isLook && last.agentId === a.agentId) groups.at(-1)!.push(a)
+        else groups.push([a])
+      }
       const look: Record<LiveEntry['state'], { mark: string; color: string }> = {
         writing: { mark: '✎ writing', color: BAR_COLORS.MID },
         running: { mark: '… running', color: BAR_COLORS.MID },
@@ -532,9 +669,29 @@ export const register: Register = (on, options) => {
         <Box flexDirection="column">
           {tabs}
           {shownCalls.length === 0 ? <Text dimColor>Code appears here as the agent reads, writes and runs it.</Text> : null}
-          {shownCalls.map(a => {
+          {groups.map((group, g) => {
+            const a = group[0]!
             const who = a.agentId ? (known.find(c => c.id === a.agentId)?.title ?? 'subagent') : ''
-            const more = a.hidden > 0 ? `${a.hidden} ${a.state === 'writing' ? 'earlier' : 'more'} lines` : ''
+            if (a.isLook) {
+              // Only the newest look shows its text; the rest are a list of where the agent went.
+              const text = a.output || a.code
+              return (
+                <Box key={`look-${group.at(-1)!.id}`} flexDirection="column" borderStyle="round" paddingX={1} marginBottom={1}>
+                  <Text bold>{group.length === 1 ? 'Looked at' : `Looked at · ${group.length} calls`}</Text>
+                  {who ? <Text dimColor wrap="truncate-end">{who}</Text> : null}
+                  {group.map(l => (
+                    <Box key={l.id} flexDirection="row" justifyContent="space-between" gap={1}>
+                      <Text wrap="truncate-end" dimColor={l !== a || g > 0}>{l.title.replace(/^(Running: |Reading )/, '')}</Text>
+                      <Box flexShrink={0} flexDirection="row" gap={1}>
+                        {l.startLine && l.code ? <Text dimColor>{`lines ${l.startLine}–${l.startLine + l.code.split('\n').length + l.hidden - 1}`}</Text> : null}
+                        <Text color={look[l.state].color}>{l.state === 'running' ? '…' : look[l.state].mark}</Text>
+                      </Box>
+                    </Box>
+                  ))}
+                  {g === 0 && text ? <Code source={text} path={a.path} startLine={a.output ? undefined : a.startLine} wrap="truncate-end" /> : null}
+                </Box>
+              )
+            }
             return (
               <Box key={a.id} flexDirection="column" borderStyle="round" paddingX={1} marginBottom={1}>
                 <Box flexDirection="row" justifyContent="space-between" gap={1}>
@@ -544,9 +701,9 @@ export const register: Register = (on, options) => {
                   </Box>
                 </Box>
                 {who ? <Text dimColor wrap="truncate-end">{who}</Text> : null}
-                {more && a.state === 'writing' ? <Text dimColor>{more}</Text> : null}
+                {a.earlier > 0 ? <Text dimColor>{`${a.earlier} earlier lines`}</Text> : null}
                 {a.code ? <Code source={a.code} format={a.format} path={a.path} language={a.language} startLine={a.startLine} wrap="truncate-end" /> : null}
-                {more && a.state !== 'writing' ? <Text dimColor>{more}</Text> : null}
+                {a.hidden > 0 ? <Text dimColor>{`${a.hidden} more lines`}</Text> : null}
                 {a.output ? <Code source={a.output} wrap="truncate-end" /> : null}
               </Box>
             )
@@ -555,6 +712,193 @@ export const register: Register = (on, options) => {
       )
     }
     const Svg = e.surface !== 'terminal' && 'Svg' in els ? els.Svg : null
+
+    if (view === 'context') {
+      const all = await read($, seen)
+      const opened = await read($, openSeen)
+      const root = await $.session.root()
+      const home = root.replace(/\\/g, '/').replace(/\/$/, '')
+      const context = (await $.session.usage({ breakdown: 'summary' }).catch(() => null))?.context
+      const parts = context?.breakdown
+      const mine = all.filter(f => !f.isAgents)
+      const held = mine.filter(f => !f.isSummarized)
+      const theirs = all.filter(f => f.isAgents && !entryOf(mine, f.path, false))
+      const shownMine = [...mine].sort((a, b) => b.at - a.at).slice(0, MAX_ROWS)
+      const newest = shownMine[0]
+      const cols = Math.max(40, (e.props.bodyColumns as number) || 60)
+      const [nameW, wordsW, tokensW] = [Math.floor(cols * 0.32), 18, 6]
+      const stripCols = Math.max(6, cols - nameW - wordsW - tokensW - 5)
+      const stripPx = Math.min(700, stripCols * 7)
+      // Past this many lines every strip is full length, so one huge file does not shrink the rest to dots.
+      const longest = Math.min(1500, Math.max(1, ...all.map(f => f.total)))
+      const GRAY = '#8a8a8a'
+      const YELLOW = '#d9a514'
+      const nameIn = (path: string) => (path.toLowerCase().startsWith(`${home.toLowerCase()}/`) ? path.slice(home.length + 1) : path)
+      const lastPart = (path: string) => path.slice(path.lastIndexOf('/') + 1)
+      const ask = (text: string) => $.prompt.fill({ text, mode: 'append' })
+
+      const strip = (f: FileSeen, color: string) => {
+        // A square root keeps a short file readable next to a long one.
+        const share = Math.max(0.15, Math.min(1, Math.sqrt(f.total / longest)))
+        if (Svg) return <Svg source={stripSvg(f.ranges, f.total, color, share, stripPx)} alt={seenText(f)} width={stripPx} height={STRIP_H} />
+        const cells = Math.max(2, Math.round(stripCols * share))
+        const runs: { isSeen: boolean; n: number }[] = []
+        for (let i = 0; i < cells; i++) {
+          const [from, to] = [(i / cells) * f.total, ((i + 1) / cells) * f.total]
+          const isSeen = f.ranges.some(([a, b]) => a - 1 < to && b > from)
+          if (runs.at(-1)?.isSeen === isSeen) runs.at(-1)!.n++
+          else runs.push({ isSeen, n: 1 })
+        }
+        return (
+          <Box flexDirection="row">
+            {runs.map((r, i) => (
+              <Text key={`r${i}`} color={r.isSeen ? color : undefined} dimColor={!r.isSeen}>{(r.isSeen ? '█' : '░').repeat(r.n)}</Text>
+            ))}
+          </Box>
+        )
+      }
+
+      const row = (f: FileSeen) => {
+        const id = `${f.isAgents ? 'a' : 'm'}:${f.path}`
+        const isOpen = opened === id
+        const color = f.isSummarized || f.isAgents ? GRAY : f.isChanged ? YELLOW : BAR_COLORS.MID
+        const words = f.isSummarized ? 'summarized' : f.isChanged ? 'changed since' : seenText(f)
+        const gaps = linesSeen(f.ranges) > 0 && !f.isSummarized && !f.isChanged ? gapsText(f) : ''
+        const name = nameIn(f.path)
+        return (
+          <Box key={id} flexDirection="column">
+            <Button key={`seen-${id}`} plain label={`${name}: ${words}`} onPress={() => update($, openSeen, v => (v === id ? '' : id))}>
+              <Box flexDirection="row" alignItems="center" gap={1}>
+                <Box width={nameW} flexShrink={0}>
+                  <Text bold={f === newest} dimColor={f.isSummarized} wrap={f.isAgents ? 'truncate-start' : 'truncate-end'}>{`${f.isAgents ? name : lastPart(f.path)}${f.isEdited ? ' ✎' : ''}`}</Text>
+                </Box>
+                <Box width={stripCols} flexGrow={1} flexShrink={1}>{strip(f, color)}</Box>
+                <Box width={wordsW} flexShrink={0} justifyContent="flex-end">
+                  <Text color={f.isChanged && !f.isSummarized ? YELLOW : undefined} dimColor={!f.isChanged || f.isSummarized}>{words}</Text>
+                </Box>
+                <Box width={tokensW} flexShrink={0} justifyContent="flex-end">
+                  <Text dimColor>{f.tokens > 0 && !f.isSummarized ? formatTokens(f.tokens) : ''}</Text>
+                </Box>
+              </Box>
+            </Button>
+            {isOpen ? (
+              <Box flexDirection="column" paddingLeft={2} marginBottom={1}>
+                <Text dimColor wrap="wrap">
+                  {[
+                    f.isSummarized ? 'Read before this chat was compacted, so only a summary of it is left' : `Looked at ${f.reads} time${f.reads === 1 ? '' : 's'}`,
+                    f.isEdited ? 'edited in this chat' : '',
+                    f.isChanged && !f.isSummarized ? 'the text on disk has changed since' : '',
+                    gaps ? `not seen: lines ${gaps}` : '',
+                  ].filter(Boolean).join(' · ')}
+                </Text>
+                <Box flexDirection="row" columnGap={2}>
+                  {gaps ? <Button key={`rest-${id}`} plain label="Ask to read the rest" onPress={() => ask(`Read the rest of ${name} (lines ${gaps}).`)} /> : null}
+                  {f.isSummarized || f.isChanged || f.isAgents ? <Button key={`again-${id}`} plain label="Ask to read it" onPress={() => ask(`Read ${name} again.`)} /> : null}
+                  <Button key={`path-${id}`} plain label="Copy path" onPress={p => $.ui.copy({ text: f.path, surface: p.surface })} />
+                </Box>
+              </Box>
+            ) : null}
+          </Box>
+        )
+      }
+
+      // What the agent left unread in the folders it did read from: the place to look for what it missed.
+      const folders = byFolder(shownMine, root)
+      const unread = new Map(
+        await Promise.all(
+          folders.map(async folder => {
+            if (/^([A-Za-z]:)?\//.test(folder.name)) return [folder.name, [] as string[]] as const
+            const entries = await $.fs.list(`${home}/${folder.name}`).catch(() => [])
+            const known = new Set(mine.map(f => f.path.toLowerCase()))
+            const here = `${home}/${folder.name === './' ? '' : folder.name}`.toLowerCase()
+            return [folder.name, entries.filter(x => x.kind === 'file' && !x.name.startsWith('.') && !known.has(here + x.name.toLowerCase())).map(x => x.name)] as const
+          }),
+        ),
+      )
+
+      const sum = (list: readonly FileSeen[]) => list.reduce((n, f) => n + f.tokens, 0)
+      const used = parts?.categories.filter(c => c.kind === 'used') ?? []
+      const chat = used.find(c => c.id === 'messages')?.tokens ?? 0
+      const setup = used.reduce((n, c) => n + c.tokens, 0) - chat
+      const files = Math.min(chat, sum(held))
+      const shares = [
+        { name: 'Files read', tokens: files, color: BAR_COLORS.MID },
+        { name: 'Rest of the chat', tokens: chat - files, color: '#6f9bc4' },
+        { name: 'Instructions and tools', tokens: setup, color: GRAY },
+      ]
+      const window = parts?.rawMaxTokens ?? 0
+      const changed = held.filter(f => f.isChanged)
+      const summarized = mine.length - held.length
+      const barCols = Math.max(20, cols - 2)
+      const heading = (text: string, right = '') => (
+        <Box flexDirection="row" justifyContent="space-between" marginTop={1}>
+          <Text bold wrap="truncate-end">{text}</Text>
+          <Text dimColor>{right}</Text>
+        </Box>
+      )
+
+      return (
+        <Box flexDirection="column">
+          {tabs}
+          {parts ? (
+            <Box key="window" flexDirection="column" marginBottom={1}>
+              <Box flexDirection="row" justifyContent="space-between">
+                <Text bold>{`${formatTokens(parts.totalTokens)} of ${formatTokens(window)} tokens in context`}</Text>
+                <Text dimColor>{`${parts.percentage}%`}</Text>
+              </Box>
+              {Svg ? (
+                <Svg source={sharesSvg(shares, window, Math.min(1200, barCols * 7))} alt={`${parts.percentage}% of the context is in use`} width={Math.min(1200, barCols * 7)} height={STRIP_H} />
+              ) : (
+                <Progress label="context" value={Math.min(1, parts.totalTokens / Math.max(1, window))} max={1} color={BAR_COLORS.MID} />
+              )}
+              <Box flexDirection="row" flexWrap="wrap" columnGap={2}>
+                {shares.map(s => (
+                  <Text key={s.name} dimColor><Text color={s.color}>●</Text>{` ${s.name} ${formatTokens(s.tokens)}`}</Text>
+                ))}
+              </Box>
+            </Box>
+          ) : null}
+          {changed.length > 0 ? (
+            <Box key="changed" flexDirection="column" borderStyle="round" borderColor={YELLOW} paddingX={1}>
+              <Text bold>{`${changed.length} file${changed.length === 1 ? ' has' : 's have'} changed since the agent read ${changed.length === 1 ? 'it' : 'them'}`}</Text>
+              <Text dimColor wrap="wrap">{changed.slice(0, 6).map(f => nameIn(f.path)).join(', ') + (changed.length > 6 ? ` and ${changed.length - 6} more` : '')}</Text>
+              <Button key="reread" plain label={changed.length === 1 ? 'Ask to read it again' : 'Ask to read them again'} onPress={() => ask(`Changed since you read ${changed.length === 1 ? 'it' : 'them'}, please read again: ${changed.map(f => nameIn(f.path)).join(', ')}.`)} />
+            </Box>
+          ) : null}
+          {summarized > 0 ? <Text key="summarized" dimColor wrap="wrap">{`${summarized} file${summarized === 1 ? ' was' : 's were'} read before the chat was compacted. The agent now has a summary, not the text.`}</Text> : null}
+          {mine.length === 0 ? <Text dimColor>Files appear here as the agent reads them.</Text> : null}
+          {folders.map(folder => {
+            const rest = unread.get(folder.name) ?? []
+            return (
+              <Box key={`dir-${folder.name}`} flexDirection="column">
+                {heading(folder.name === './' ? 'Project root' : folder.name, `${folder.files.length} read`)}
+                {folder.files.map(row)}
+                {rest.length > 0 ? <Text dimColor wrap="truncate-end">{`Not read: ${rest.slice(0, 8).join(', ')}${rest.length > 8 ? ` and ${rest.length - 8} more` : ''}`}</Text> : null}
+              </Box>
+            )
+          })}
+          {mine.length > MAX_ROWS ? <Text dimColor>{`${mine.length - MAX_ROWS} files read earlier are not shown`}</Text> : null}
+          {theirs.length > 0 ? (
+            <Box key="agents-only" flexDirection="column">
+              {heading('Read only by subagents', `${theirs.length}`)}
+              <Text dimColor wrap="wrap">This chat has their reports, not these files.</Text>
+              {theirs.slice(-MAX_ROWS / 2).map(row)}
+            </Box>
+          ) : null}
+          {parts && parts.memoryFiles.length > 0 ? (
+            <Box key="memory" flexDirection="column">
+              {heading('Loaded at the start')}
+              {parts.memoryFiles.map(m => (
+                <Box key={m.path} flexDirection="row" justifyContent="space-between" gap={1}>
+                  <Text dimColor wrap="truncate-start">{nameIn(m.path.replace(/\\/g, '/'))}</Text>
+                  <Text dimColor>{formatTokens(m.tokens)}</Text>
+                </Box>
+              ))}
+            </Box>
+          ) : null}
+        </Box>
+      )
+    }
     const live = new Map((await $.agent.list().catch(() => [])).map(a => [a.id, a]))
     const now = await $.clock.now()
     // A run the engine counts as over is drawn over, even before its report arrives. One the engine
@@ -855,6 +1199,7 @@ export const register: Register = (on, options) => {
           }}
         />
         <Button key="live" plain label="live code" onPress={() => openPane($, 'live')} />
+        <Button key="context" plain label="context" onPress={() => openPane($, 'context')} />
         <Button key="agents" plain label="agents" onPress={() => openPane($, 'agents')} />
         <Button key="details" plain label={detailed ? 'less' : 'more'} onPress={() => update($, isDetailed, v => !v)} />
       </Box>

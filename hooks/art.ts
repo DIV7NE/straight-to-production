@@ -1,4 +1,5 @@
-// stpx's own drawings for the agents panel: a small pixel critter per subagent and a sparkle bar.
+// stpx's own drawings for the side panel: a pixel critter and a sparkle bar per subagent, and the context map's strips.
+import type { LineRange } from '../types'
 
 // The critter, one character per pixel: # body, o eye, a antenna tip, f foot.
 const CRITTER = [
@@ -57,6 +58,37 @@ export function speckle(width: number, height: number, seed = 11) {
     }
   }
   return dots.join('')
+}
+
+export const STRIP_H = 10
+
+/** A file as a strip as long as the file is, its seen lines filled in. */
+export function stripSvg(ranges: readonly LineRange[], total: number, color: string, share: number, width: number): string {
+  const w = Math.max(16, Math.round(width * share))
+  const at = (line: number) => (line / Math.max(1, total)) * w
+  const parts = ranges.map(([a, b]) => `<rect x="${at(a - 1).toFixed(1)}" width="${Math.max(1.5, at(b) - at(a - 1)).toFixed(1)}" height="${STRIP_H}" fill="${color}"/>`)
+  return (
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${STRIP_H}" viewBox="0 0 ${width} ${STRIP_H}">` +
+    `<defs><clipPath id="st"><rect width="${w}" height="${STRIP_H}" rx="3"/></clipPath></defs>` +
+    `<g clip-path="url(#st)"><rect width="${w}" height="${STRIP_H}" fill="#808080" opacity=".28"/>${parts.join('')}</g></svg>`
+  )
+}
+
+export type Share = { tokens: number; color: string }
+
+/** What fills the context window, side by side on a track as long as the window. */
+export function sharesSvg(shares: readonly Share[], window: number, width: number): string {
+  let x = 0
+  const parts = shares.map(s => {
+    const w = (s.tokens / Math.max(1, window)) * width
+    x += w
+    return `<rect x="${(x - w).toFixed(1)}" width="${Math.max(w > 0 ? 1.5 : 0, w).toFixed(1)}" height="${STRIP_H}" fill="${s.color}"/>`
+  })
+  return (
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${STRIP_H}" viewBox="0 0 ${width} ${STRIP_H}">` +
+    `<defs><clipPath id="sh"><rect width="${width}" height="${STRIP_H}" rx="${STRIP_H / 2}"/></clipPath></defs>` +
+    `<g clip-path="url(#sh)"><rect width="${width}" height="${STRIP_H}" fill="#808080" opacity=".28"/>${parts.join('')}</g></svg>`
+  )
 }
 
 const CARD_BAR_H = 8

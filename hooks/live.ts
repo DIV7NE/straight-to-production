@@ -1,4 +1,5 @@
 import type { LiveEntry } from '../types'
+import { isLookingOnly } from './context'
 import { describeStep } from './rules'
 
 // The calls worth watching: writing code, reading and searching it, and running commands.
@@ -7,11 +8,11 @@ export const isLive = (tool: string) => LIVE_TOOLS.has(tool)
 
 // Code refuses more than 100000 characters in one drawing; these keep the MAX_SHOWN entries of the pane under it.
 const MAX_LINE = 120
-const WRITING_LINES = 30
-const DONE_LINES = 40
+const INPUT_LINES = 30
+const DIFF_LINES = 40
 const PEEK_LINES = 12
 
-type Body = Pick<LiveEntry, 'code' | 'format' | 'hidden'> & Partial<Pick<LiveEntry, 'path' | 'language' | 'startLine' | 'output'>>
+type Body = Pick<LiveEntry, 'code' | 'format' | 'earlier' | 'hidden'> & Partial<Pick<LiveEntry, 'path' | 'language' | 'startLine' | 'output'>>
 type Hunk = { oldStart: number; newStart: number; lines: string[] }
 
 /** Lines an element accepts: no colour codes, no control characters or broken surrogates, none overlong. */
@@ -52,18 +53,18 @@ function writtenText(tool: string, input: Record<string, unknown>): string {
   return str(input.content) || str(input.new_string) || str(input.new_source) || str(input.command)
 }
 
-/** What the call writes, from its arguments; while they still stream, the newest lines. */
-function inputBody(tool: string, input: Record<string, unknown>, isWriting: boolean): Body {
+/** What the call writes, from its arguments: the newest lines, the same ones once it is whole, so the view never jumps. */
+function inputBody(tool: string, input: Record<string, unknown>): Body {
   const text = writtenText(tool, input)
   const all = text ? linesOf(text) : []
-  const limit = isWriting ? WRITING_LINES : DONE_LINES
-  const from = isWriting ? Math.max(0, all.length - limit) : 0
+  const from = Math.max(0, all.length - INPUT_LINES)
   const path = str(input.file_path) || str(input.notebook_path)
   const language = tool === 'Bash' ? 'bash' : tool === 'PowerShell' ? 'powershell' : ''
   return {
-    code: all.slice(from, from + limit).join('\n'),
+    code: all.slice(from).join('\n'),
     format: 'source',
-    hidden: Math.max(0, all.length - limit),
+    earlier: from,
+    hidden: 0,
     ...(path ? { path } : {}),
     ...(language ? { language } : {}),
     // Only a whole file's lines have numbers known from the arguments.
@@ -72,9 +73,9 @@ function inputBody(tool: string, input: Record<string, unknown>, isWriting: bool
 }
 
 /** A patch as unified-diff text. A hunk cut to the limit gets its counts from the lines kept, or it would not parse. */
-function diffBody(hunks: Hunk[]): Pick<LiveEntry, 'code' | 'hidden'> {
+function diffBody(hunks: Hunk[]): Pick<LiveEntry, 'code' | 'earlier' | 'hidden'> {
   const out: string[] = []
-  let room = DONE_LINES
+  let room = DIFF_LINES
   let hidden = 0
   for (const h of hunks) {
     const lines = h.lines.filter(l => /^[ +-]/.test(l)).map(l => linesOf(l).join(' '))
@@ -85,7 +86,7 @@ function diffBody(hunks: Hunk[]): Pick<LiveEntry, 'code' | 'hidden'> {
     const count = (mark: string) => kept.filter(l => l[0] === ' ' || l[0] === mark).length
     out.push(`@@ -${h.oldStart},${count('-')} +${h.newStart},${count('+')} @@`, ...kept)
   }
-  return { code: out.join('\n'), hidden }
+  return { code: out.join('\n'), earlier: 0, hidden }
 }
 
 /** What the finished call adds: the real diff of an edit, the lines read, the matches, the command's output. */
@@ -114,8 +115,12 @@ function outputOf(text: string, isTail: boolean): Partial<Body> {
   return output ? { output } : {}
 }
 
+const LOOK_TOOLS = new Set(['Read', 'Grep', 'Glob'])
+const isLook = (tool: string, input: Record<string, unknown>) =>
+  LOOK_TOOLS.has(tool) || ((tool === 'Bash' || tool === 'PowerShell') && isLookingOnly(str(input.command), tool === 'PowerShell'))
+
 export function entryFor(id: string, tool: string, input: Record<string, unknown>, state: LiveEntry['state'], agentId?: string): LiveEntry {
-  return { id, title: describeStep(tool, input), state, ...inputBody(tool, input, state === 'writing'), ...(agentId ? { agentId } : {}) }
+  return { id, title: describeStep(tool, input), state, ...inputBody(tool, input), ...(agentId ? { agentId } : {}), ...(state !== 'writing' && isLook(tool, input) ? { isLook: true } : {}) }
 }
 
 export function finishEntry(entry: LiveEntry, tool: string, result: unknown, isFailed: boolean): LiveEntry {
