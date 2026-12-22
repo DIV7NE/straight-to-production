@@ -1,9 +1,10 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { AgentCard, RouterMode, Signals, Task, TaskStatus, TestState } from '../types'
+import type { AgentCard, LiveEntry, RouterMode, Signals, Task, TaskStatus, TestState } from '../types'
 import { MODE_SETS, TIERS, agentTranscriptPath, choicesText, describeStep, parseTranscript, isScratch, formatDuration, formatTokens, isOnTier, isPlumbing, prettyModel, isSource, isTestCommand, modeSetFor, parseBrief, riskOf, signalsIn, tierFor } from './rules'
 import type { ChatLine, ModeSet } from './rules'
+import { entryFor, finishEntry, isLive, partialInput } from './live'
 import { BAR_COLORS, BAR_H, barCells, barSvg } from './bar'
 import { CARD_BAR, CRITTER_H, CRITTER_W, cardBarSvg, critterSvg } from './art'
 
@@ -23,6 +24,20 @@ const openAgent = atom({ plugin: 'stpx', key: 'openAgent' } as const, null)
 const menuAgent = atom({ plugin: 'stpx', key: 'menuAgent' } as const, null)
 // The model the API reports for the main chat's latest response: proof of where a request really went.
 const answeredBy = atom({ plugin: 'stpx', key: 'answeredBy' } as const, '')
+// Output tokens per second of the main chat's latest response, timed from its first streamed piece.
+const speed = atom({ plugin: 'stpx', key: 'speed' } as const, 0)
+// A response that streams for less than this arrives in one burst, so its rate would mean nothing.
+const MIN_TIMED_MS = 500
+// The live view: calls whose arguments are still streaming, then the calls that ran, oldest first.
+const writing = atom({ plugin: 'stpx', key: 'writing' } as const, [])
+const activity = atom({ plugin: 'stpx', key: 'activity' } as const, [])
+const paneView = atom({ plugin: 'stpx', key: 'paneView' } as const, 'live')
+// Whether the side panel has opened by itself this session; it does so once, so closing it sticks.
+const isPaneOffered = atom({ plugin: 'stpx', key: 'isPaneOffered' } as const, false)
+const MAX_ACTIVITY = 40
+const MAX_SHOWN = 12
+// How many characters of a call's arguments arrive between two redraws of the live view.
+const REDRAW_EVERY = 120
 const PANE = 'stpx-agents'
 const MAX_CARDS = 40
 // How long a card the engine no longer lists may stay Working before it is drawn ended.
@@ -60,6 +75,17 @@ async function readAgentChat($: EngineInterface, agentId: string): Promise<ChatL
   const offset = Math.max(0, size - CHAT_TAIL_BYTES)
   const lines = parseTranscript(String(await $.fs.read(path, { offset, length: size - offset })))
   return lines.length > 0 ? lines : 'Nothing in the transcript yet.'
+}
+
+async function openPane($: EngineInterface, view: 'live' | 'agents') {
+  await update($, isPaneOffered, () => true)
+  await update($, paneView, () => view)
+  void $.ui.open({ id: PANE, title: 'stpx' }).catch(() => undefined)
+}
+
+/** Opens the side panel the first time there is something to show in it. */
+async function offerPane($: EngineInterface, view: 'live' | 'agents') {
+  if (!(await read($, isPaneOffered))) await openPane($, view)
 }
 
 /** Logs a subagent's tool call on its card: the last three steps and a count. */
@@ -232,6 +258,9 @@ export const register: Register = (on, options) => {
       await update($, tasks, () => [])
       await update($, created, () => [])
       await update($, tests, () => 'none')
+      await update($, speed, () => 0)
+      await update($, writing, () => [])
+      await update($, activity, () => [])
       await update($, signals, () => ({ todo: 0, debug: 0, emptyCatch: 0 }))
     }
     return next(e)
@@ -313,7 +342,39 @@ export const register: Register = (on, options) => {
     }
     if (!e.agentId) currentModel = e.model
     const chosen = isHeldByPerson ? null : picked
-    const r = yield* next(chosen ? { ...e, model: chosen.model, ...(chosen.effort ? { effort: chosen.effort } : {}) } : e)
+    const stream = next(chosen ? { ...e, model: chosen.model, ...(chosen.effort ? { effort: chosen.effort } : {}) } : e)
+    let startedAt: number | undefined
+    const calls = new Map<number, { id: string; name: string; json: string; drawn: number }>()
+    const dropWriting = async () => {
+      if ((await read($, writing)).some(w => w.agentId === e.agentId)) await update($, writing, list => list.filter(w => w.agentId !== e.agentId))
+    }
+    // A call refused before it ran leaves its entry here; the loop's next request clears it.
+    await dropWriting()
+    let isWhole = false
+    try {
+      for await (const chunk of stream) {
+        if (!e.agentId) startedAt ??= await $.clock.now()
+        yield chunk
+        if (chunk.kind === 'tool' && isLive(chunk.name)) calls.set(chunk.index, { id: chunk.id, name: chunk.name, json: '', drawn: 0 })
+        const call = chunk.kind === 'input' ? calls.get(chunk.index) : undefined
+        if (!call || chunk.kind !== 'input') continue
+        call.json += chunk.json
+        if (call.json.length - call.drawn < REDRAW_EVERY) continue
+        call.drawn = call.json.length
+        const input = partialInput(call.json)
+        if (!input) continue
+        const entry = entryFor(call.id, call.name, input, 'writing', e.agentId)
+        await update($, writing, list => (list.some(w => w.id === entry.id) ? list.map(w => (w.id === entry.id ? entry : w)) : [...list, entry]))
+        if (EDIT_TOOLS.has(call.name)) await offerPane($, 'live')
+      }
+      isWhole = true
+    } finally {
+      if (!isWhole) await dropWriting()
+    }
+    const r = await stream.result
+    const elapsed = startedAt === undefined ? 0 : (await $.clock.now()) - startedAt
+    const output = r.usage?.output_tokens ?? 0
+    if (output > 0 && elapsed >= MIN_TIMED_MS) await update($, speed, () => Math.round((output * 1000) / elapsed))
     const replied = r.usage?.model
     if (!e.agentId && replied && replied !== (await read($, answeredBy))) await update($, answeredBy, () => replied)
     if (!e.agentId) {
@@ -337,9 +398,19 @@ export const register: Register = (on, options) => {
   on('tool.call', async ($, e, next) => {
     const target = e.tool === 'Write' ? (e as unknown as { file_path?: unknown }).file_path : undefined
     const isNewFile = typeof target === 'string' && !(await $.fs.exists(target).catch(() => true))
-    const r = await next(e)
-    if (isNewFile && r.deny === undefined && !r.isError) await noteCreated($, target)
     const args = e as unknown as Record<string, unknown>
+    const entry = isLive(e.tool) ? entryFor(e.tool_use_id, e.tool, args, 'running', e.agentId) : undefined
+    if (entry) {
+      await update($, activity, list => [...list.filter(a => a.id !== entry.id), entry].slice(-MAX_ACTIVITY))
+      await update($, writing, list => list.filter(w => w.id !== entry.id))
+      if (EDIT_TOOLS.has(e.tool)) await offerPane($, 'live')
+    }
+    const r = await next(e)
+    if (entry) {
+      const ended = finishEntry(entry, e.tool, r.result, r.deny !== undefined || r.isError === true)
+      await update($, activity, list => list.map(a => (a.id === ended.id ? ended : a)))
+    }
+    if (isNewFile && r.deny === undefined && !r.isError) await noteCreated($, target)
     if (e.agentId) {
       if (r.deny === undefined && !isPlumbing(e.tool)) await noteStep($, e.agentId, describeStep(e.tool, args))
       return r
@@ -417,7 +488,7 @@ export const register: Register = (on, options) => {
       prompt: e.prompt,
     }
     await update($, agents, cards => [...cards.filter(c => c.id !== id), card].slice(-MAX_CARDS))
-    if (list.length === 0) void $.ui.open({ id: PANE, title: 'stpx agents' })
+    if (list.length === 0) await offerPane($, 'agents')
     return r
   }).catch(($, e, next) => next(e))
 
@@ -433,14 +504,63 @@ export const register: Register = (on, options) => {
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const els = $.ui.resolve(e)
-    const { Box, Button, Input, Progress, Text } = els
+    const { Box, Button, Code, Input, Progress, Text } = els
+    const view = await read($, paneView)
+    const known = await read($, agents)
+    const tab = (id: 'live' | 'agents', label: string) => (
+      <Button key={`tab-${id}`} plain onPress={() => update($, paneView, () => id)}>
+        <Text bold={view === id} dimColor={view !== id} color={view === id ? BAR_COLORS.MID : undefined}>{label}</Text>
+      </Button>
+    )
+    const tabs = (
+      <Box key="tabs" flexDirection="row" columnGap={2} marginBottom={1}>
+        {tab('live', 'Live code')}
+        {tab('agents', known.length > 0 ? `Agents · ${known.length}` : 'Agents')}
+      </Box>
+    )
+
+    if (view === 'live') {
+      // Newest first: the engine owns the pane's scroll, so the top is the one place always in sight.
+      const shownCalls = [...(await read($, activity)), ...(await read($, writing))].slice(-MAX_SHOWN).reverse()
+      const look: Record<LiveEntry['state'], { mark: string; color: string }> = {
+        writing: { mark: '✎ writing', color: BAR_COLORS.MID },
+        running: { mark: '… running', color: BAR_COLORS.MID },
+        done: { mark: '✓', color: 'green' },
+        failed: { mark: '✗', color: 'red' },
+      }
+      return (
+        <Box flexDirection="column">
+          {tabs}
+          {shownCalls.length === 0 ? <Text dimColor>Code appears here as the agent reads, writes and runs it.</Text> : null}
+          {shownCalls.map(a => {
+            const who = a.agentId ? (known.find(c => c.id === a.agentId)?.title ?? 'subagent') : ''
+            const more = a.hidden > 0 ? `${a.hidden} ${a.state === 'writing' ? 'earlier' : 'more'} lines` : ''
+            return (
+              <Box key={a.id} flexDirection="column" borderStyle="round" paddingX={1} marginBottom={1}>
+                <Box flexDirection="row" justifyContent="space-between" gap={1}>
+                  <Text bold wrap="truncate-end">{a.title}</Text>
+                  <Box flexShrink={0}>
+                    <Text color={look[a.state].color}>{look[a.state].mark}</Text>
+                  </Box>
+                </Box>
+                {who ? <Text dimColor wrap="truncate-end">{who}</Text> : null}
+                {more && a.state === 'writing' ? <Text dimColor>{more}</Text> : null}
+                {a.code ? <Code source={a.code} format={a.format} path={a.path} language={a.language} startLine={a.startLine} wrap="truncate-end" /> : null}
+                {more && a.state !== 'writing' ? <Text dimColor>{more}</Text> : null}
+                {a.output ? <Code source={a.output} wrap="truncate-end" /> : null}
+              </Box>
+            )
+          })}
+        </Box>
+      )
+    }
     const Svg = e.surface !== 'terminal' && 'Svg' in els ? els.Svg : null
     const live = new Map((await $.agent.list().catch(() => [])).map(a => [a.id, a]))
     const now = await $.clock.now()
     // A run the engine counts as over is drawn over, even before its report arrives. One the engine
     // no longer lists at all was dropped without a report, so after a grace period it is drawn ended.
     const over: Record<string, AgentCard['status']> = { completed: 'completed', failed: 'failed', killed: 'stopped' }
-    const cards = (await read($, agents)).map(c => {
+    const cards = known.map(c => {
       if (c.status !== 'running') return c
       const a = live.get(c.id)
       const ended = a ? over[a.taskStatus] : now - c.startedAt > LOST_AFTER_MS ? 'stopped' : undefined
@@ -481,7 +601,14 @@ export const register: Register = (on, options) => {
       />
     )
 
-    if (cards.length === 0) return <Text dimColor>No subagents in this chat yet.</Text>
+    if (cards.length === 0) {
+      return (
+        <Box flexDirection="column">
+          {tabs}
+          <Text dimColor>No subagents in this chat yet.</Text>
+        </Box>
+      )
+    }
 
     const shown = opened ? cards.find(c => c.id === opened) : undefined
     if (shown) {
@@ -611,6 +738,7 @@ export const register: Register = (on, options) => {
 
     return (
       <Box flexDirection="column">
+        {tabs}
         <Text color="green">{`${cards.length} subagent${cards.length === 1 ? '' : 's'} in this chat`}</Text>
         <Box flexDirection="row" gap={1}>
           {stat('Total chat cost', usage?.cost ? `$${usage.cost.usd.toFixed(2)}` : 'unknown')}
@@ -690,6 +818,7 @@ export const register: Register = (on, options) => {
     const flags = signalCount(s)
     const made = await read($, created)
     const replier = await read($, answeredBy)
+    const rate = await read($, speed)
     const tier = b?.bar === 'production' || b?.bar === 'prod' ? 'PROD' : b?.bar === 'mvp' ? 'MVP' : ''
     const routeLabel =
       mode === 'off' ? 'router off' : mode === 'auto' && isHeldByPerson ? 'router auto: held by /model' : `router ${mode}${chosen ? `: ${chosen.name}` : ''}`
@@ -708,6 +837,7 @@ export const register: Register = (on, options) => {
         {chip('tests', testMark[0], testMark[1])}
         {flags > 0 ? chip('flags', `⚠ ${flags} leftovers`, 'yellow') : null}
         {replier ? chip('answered', `answered by ${prettyModel(replier)}`, 'gray') : null}
+        {rate > 0 ? chip('speed', `${rate} tok/s`, 'gray') : null}
         {made.length > 0 ? chip('created', `+${made.length} new file${made.length === 1 ? '' : 's'}`, made.some(isScratch) ? 'yellow' : undefined) : null}
         <Button key="autopilot" plain label={autopilot ? 'autopilot on' : 'autopilot off'} onPress={() => update($, isAutopilot, v => !v)} />
         <Button key="ownership" plain label={ownership ? 'ownership on' : 'ownership off'} onPress={() => update($, isOwnership, v => !v)} />
@@ -724,7 +854,8 @@ export const register: Register = (on, options) => {
             if (nextMode === 'off') await $.store.set('switch', 'ask')
           }}
         />
-        <Button key="agents" plain label="agents" onPress={() => void $.ui.open({ id: PANE, title: 'stpx agents' })} />
+        <Button key="live" plain label="live code" onPress={() => openPane($, 'live')} />
+        <Button key="agents" plain label="agents" onPress={() => openPane($, 'agents')} />
         <Button key="details" plain label={detailed ? 'less' : 'more'} onPress={() => update($, isDetailed, v => !v)} />
       </Box>
     )
