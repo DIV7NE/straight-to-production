@@ -19,13 +19,17 @@ Requires a Claude Code release with plugin hooks modules (developed against 2.1.
 
 **The project brief.** `.stpx/brief.md` holds the goal, production or MVP, the done checks, how to run and test the project, and what is off-limits. It is loaded into every session of the project, so a project-level `CLAUDE.md` becomes optional.
 
-**The band.** Above the prompt, a Claude-orange progress bar follows the task list the agent keeps (or the brief's done checks when there is none), with the step in progress beneath it. A row under it shows production or MVP, done checks ticked, the last test result (`✓`, `✗`, or `~` when code changed since it passed), and a count of leftovers such as TODO markers, debug output and empty catch blocks in what the agent wrote. Its buttons toggle:
+**The band.** Above the prompt, a Claude-orange progress bar follows the task list the agent keeps (or the brief's done checks when there is none), with the step in progress beneath it. A row under it shows production or MVP, done checks ticked, the last test result (`✓`, `✗`, or `~` when code changed since it passed), a count of leftovers such as TODO markers, debug output and empty catch blocks in what the agent wrote, and the output speed of the main chat's last response in tokens per second (the API's output token count, thinking included, over the time it streamed). Its buttons toggle:
 
 - **autopilot**: for unattended runs. When the agent stops while done checks in the brief are still open, it is sent back with the open items named, up to three times, then stops and reports.
 - **ownership**: tells the agent to treat the project as its own and fix design problems at the root. This produces broader changes and more output, so it is off by default.
 - **router** (starts off; the button cycles off, suggest, auto): on each new task, two small-model calls pick the model and effort (Haiku for trivial work up to Fable for hard work) and whether autopilot or ownership fits. `suggest` only tells you, and only when your current model does not fit; `auto` switches. A change of model starts the prompt cache over, so once a conversation passes about 30k tokens of context, `auto` asks before switching: switch now, stay, or always switch (which holds across sessions until you turn the router off). If you pick a model yourself with `/model`, auto routing holds off until you press the router button again. In auto mode the model shown in the app's own bottom bar does not change: a plugin can rewrite the model of each request but cannot set the session's model without writing it into your settings file, so the band shows the model actually used (`router auto: sonnet · medium`). Security research and reverse engineering go to Mythos only if you turn on the plugin's `mythos` setting, since it needs Mythos access; otherwise they go to Fable at max effort.
 
-**The agents panel.** A side pane opens with the first subagent of a chat: a card per subagent with its task, model and effort, tokens, time, last steps and a progress bar, under totals for chat cost, subagent tokens and time. Click a card to open that subagent's live conversation in the main view. Its `⋯` button opens actions: show the conversation inside the panel, send the agent a message (a finished agent resumes from its transcript), stop a running one, copy its prompt or id, or remove the card. The band's `agents` button reopens it.
+**The side panel.** A pane with two tabs. It opens by itself once per chat, at the first file edit or the first subagent, and the band's `live code` and `agents` buttons reopen it.
+
+*Live code* shows the agent's work as it happens, newest first: a file or edit appears while the model is still writing it, then turns into the real diff; reads show the lines read, searches their matches, commands their output. Subagents' work is shown there too, under the subagent's name. It keeps the last 12 calls and shortens long ones.
+
+*Agents* has a card per subagent with its task, model and effort, tokens, time, last steps and a progress bar, under totals for chat cost, subagent tokens and time. Click a card to open that subagent's live conversation in the main view. Its `⋯` button opens actions: show the conversation inside the panel, send the agent a message (a finished agent resumes from its transcript), stop a running one, copy its prompt or id, or remove the card.
 
 **Project hygiene.** The band counts the files the agent created. When it stops while a file it created looks like scratch or a backup copy (`tmp_`, `debug`, `_old`, `-copy`, `v2`, `.bak`, `.log` and similar), it is sent back once per prompt to delete it or say why it belongs. The guidance also asks for the smallest change that reaches the goal, and after a sizeable change the agent offers to run `/simplify` in a separate session.
 
@@ -46,7 +50,7 @@ claude plugin validate .
 claude plugin test .
 ```
 
-The guidance lives in `core.md`, the commands in `skills/`, shared checklists in `references/`, and the hooks module in `hooks/register.tsx`, with its pure logic in `hooks/rules.ts` and its drawings in `hooks/bar.ts` and `hooks/art.ts`.
+The guidance lives in `core.md`, the commands in `skills/`, shared checklists in `references/`, and the hooks module in `hooks/register.tsx`, with its pure logic in `hooks/rules.ts` and `hooks/live.ts` and its drawings in `hooks/bar.ts` and `hooks/art.ts`.
 
 ## License
 

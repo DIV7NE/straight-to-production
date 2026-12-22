@@ -516,3 +516,92 @@ test('the band shows the model the API says answered, not only the one the route
   for await (const _ of step) void _
   expect(await bandText($, 'terminal')).toContain('answered by Sonnet 5.5')
 })
+
+test('the band shows output tokens per second, timed while the response streams', async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  rig(on, {})
+  on('turn.step', async function* () {
+    yield { kind: 'text', index: 0, text: 'a' } as never
+    await clock.advance(2_000)
+    yield { kind: 'text', index: 0, text: 'b' } as never
+    return { turnId: 't', index: 0, answer: 'ab', stopReason: 'end_turn', usage: { model: 'claude-sonnet-5-5', input_tokens: 1, output_tokens: 150, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }, toolUses: [] } as never
+  })
+  await $.session.start({ cwd: '/proj', surface: 'terminal', isInteractive: true })
+  const step = $.turn.step({ turnId: 't', index: 0, model: 'claude-sonnet-5-5', messageCount: 1 })
+  for await (const _ of step) void _
+  expect(await bandText($, 'terminal')).toContain('75 tok/s')
+})
+
+for (const surface of ['terminal', 'desktop'] as const) {
+  test(`the live view shows a file while it is written, then its diff (${surface})`, async ($, on) => {
+    mock.clock(on, { now: 1_000_000 })
+    const opened: string[] = []
+    let isMidStream: () => void = () => {}
+    const midStream = new Promise<void>(done => (isMidStream = done))
+    let resume: () => void = () => {}
+    const paused = new Promise<void>(done => (resume = done))
+    const content = `export const total = 42\n${'// filler\n'.repeat(20)}`
+    on('tool.call', { tool: 'Edit' }, async () => ({ result: { structuredPatch: [{ oldStart: 3, oldLines: 1, newStart: 3, newLines: 1, lines: ['-before', '+after'] }] } }) as never)
+    rig(on, {})
+    on('ui.open', async ($, e) => {
+      opened.push((e as { id: string }).id)
+      return { value: { isPlaced: true } } as never
+    })
+    on('turn.step', async function* () {
+      yield { kind: 'tool', index: 0, id: 'w1', name: 'Write' } as never
+      yield { kind: 'input', index: 0, json: JSON.stringify({ file_path: '/proj/src/total.ts', content }).slice(0, -30) } as never
+      isMidStream()
+      await paused
+      return { turnId: 't', index: 0, answer: '', stopReason: 'tool_use', usage: null, toolUses: [] } as never
+    })
+    await $.session.start({ cwd: '/proj', surface, isInteractive: true })
+    const pane = async () => {
+      const ui = await $.ui.mount({ ...PANE_TARGET, surface } as never)
+      const text = (await ui.find({ type: 'Box' }))?.text ?? ''
+      const code = ((await ui.find({ type: 'Code' })) as { props?: { source?: string; format?: string } } | undefined)?.props
+      await ui.unmount()
+      return { text, code }
+    }
+
+    const running = (async () => {
+      for await (const _ of $.turn.step({ turnId: 't', index: 0, model: 'm', messageCount: 1 })) void _
+    })()
+    await midStream
+    const during = await pane()
+    expect(during.text).toContain('Writing src/total.ts')
+    expect(during.text).toContain('writing')
+    expect(during.code?.source).toContain('export const total = 42')
+    expect(opened).toEqual(['stpx-agents'])
+    resume()
+    await running
+
+    // The call keeps its id from the stream to the run, so it replaces the entry being written.
+    await $.tool.call({ tool: 'Write', tool_use_id: 'w1', file_path: '/proj/src/total.ts', content } as never)
+    expect((await pane()).text).not.toContain('writing')
+    await $.tool.call({ tool: 'Edit', file_path: '/proj/src/total.ts', old_string: 'before', new_string: 'after' } as never)
+    const after = await pane()
+    expect(after.text).toContain('Editing src/total.ts')
+    expect(after.code).toEqual(expect.objectContaining({ format: 'diff', source: '@@ -3,1 +3,1 @@\n-before\n+after' }))
+    // It opened by itself once; a second edit does not bring back a pane the person closed.
+    expect(opened).toEqual(['stpx-agents'])
+  })
+}
+
+test('an interrupted response leaves nothing marked as being written', async ($, on) => {
+  mock.clock(on, { now: 1_000_000 })
+  rig(on, {})
+  on('ui.open', async () => ({ value: { isPlaced: true } }) as never)
+  on('turn.step', async function* () {
+    yield { kind: 'tool', index: 0, id: 'w1', name: 'Write' } as never
+    for (;;) yield { kind: 'input', index: 0, json: `{"file_path":"/proj/a.ts","content":"${'x'.repeat(200)}` } as never
+  })
+  await $.session.start({ cwd: '/proj', surface: 'terminal', isInteractive: true })
+  let seen = 0
+  for await (const _ of $.turn.step({ turnId: 't', index: 0, model: 'm', messageCount: 1 })) {
+    if (++seen === 3) break
+  }
+  const ui = await $.ui.mount({ ...PANE_TARGET, surface: 'terminal' } as never)
+  const text = (await ui.find({ type: 'Box' }))?.text ?? ''
+  await ui.unmount()
+  expect(text).toContain('Code appears here')
+})
