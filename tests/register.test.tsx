@@ -29,7 +29,6 @@ function rig(on: On, files: Record<string, string>) {
     const command = (e as { command?: string }).command ?? ''
     return { result: 'ok', isError: command.includes('test') && state.failing } as never
   })
-  on('tool.check', async () => ({ decision: 'allow' }) as never)
   on('ui.render', async ($, e) => {
     const { Box } = $.ui.resolve(e)
     return (<Box />) as never
@@ -194,14 +193,6 @@ test('a file outside the project adds no leftovers', async ($, on) => {
   await $.session.start({ cwd: '/proj', surface: 'terminal', isInteractive: true })
   await $.tool.call({ tool: 'Write', file_path: '/tmp/demo.ts', content: 'x // TODO one' })
   expect(await bandText($, 'terminal')).not.toContain('⚠')
-})
-
-test('a destructive command asks the person first, in Bash and PowerShell', async ($, on) => {
-  rig(on, {})
-  await $.session.start({ cwd: '/proj', surface: 'terminal', isInteractive: true })
-  expect((await $.tool.check({ tool: 'Bash', input: { command: 'git push --force origin main' } })).decision).toBe('ask')
-  expect((await $.tool.check({ tool: 'PowerShell', input: { command: 'Remove-Item -Recurse -Force C:\\Users\\me' } })).decision).toBe('ask')
-  expect((await $.tool.check({ tool: 'Bash', input: { command: 'git status' } })).decision).toBe('allow')
 })
 
 function deciderRig(on: On, toasts: string[], mode: 'suggest' | 'auto') {

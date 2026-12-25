@@ -1,6 +1,6 @@
 {
   "name": "stpx",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Straight to production: lean senior-engineer guidance for Claude Code on any kind of project, with a live view of the goal and what has been verified.",
   "author": {
     "name": "DIV7NE",

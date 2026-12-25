@@ -10,34 +10,6 @@ export function parseBrief(text: string): Brief {
   return { goal: field('Goal'), bar: field('Bar').toLowerCase(), done }
 }
 
-type Risk = { pattern: RegExp; why: string }
-
-// A recursive delete is only flagged when it reaches outside the project: root, home, parent or a drive.
-// A lone slash counts as the root only when it is not a cmd switch such as /s or /q.
-const WIDE_TARGET = String.raw`(\s|=|['"])(\/(?![a-zA-Z]{1,2}(\s|$))|~|\.\.|\$HOME|\$env:USERPROFILE|[A-Za-z]:[\\/]|\*)`
-
-// Every shell's recursive delete: rm and its PowerShell aliases, cmd's del/erase/rd/rmdir, Remove-Item.
-const DELETE = String.raw`\b(rm|ri|rd|rmdir|del|erase|Remove-Item)\b`
-// rm's short-flag clusters use only these letters, so PowerShell's -Force does not read as -r.
-const RECURSIVE = String.raw`(?=[^;&|]*\s(-[fivdI]*r[fivdI]*\b|-rec\w*\b|--recursive\b|\/s\b))`
-
-const RISKS: Risk[] = [
-  { pattern: new RegExp(DELETE + RECURSIVE + String.raw`[^;&|]*` + WIDE_TARGET, 'i'), why: 'recursive delete outside the project' },
-  // --force, a short-flag cluster holding f (-f, -uf), or a +refspec all overwrite the remote branch.
-  { pattern: /\bgit\s+push\b[^;&|]*\s(--force(?!-with-lease)\b|-[a-zA-Z]*f[a-zA-Z]*\b|\+[\w./-])/, why: 'force push rewrites shared history' },
-  { pattern: /\bgit\s+reset\s+[^;&|]*--hard\b/, why: 'discards uncommitted work' },
-  { pattern: /\bgit\s+clean\s+[^;&|]*-\w*f/, why: 'deletes untracked files' },
-  { pattern: /\b(mkfs(\.\w+)?|diskpart|Format-Volume|Clear-Disk|Remove-Partition|Initialize-Disk)\b/i, why: 'formats or repartitions a disk' },
-  { pattern: /\bdd\b[^;&|]*\bof=\/dev\//, why: 'writes raw bytes to a device' },
-  { pattern: /\bformat\s+[A-Za-z]:/i, why: 'formats a drive' },
-  { pattern: /\b(DROP\s+(TABLE|DATABASE|SCHEMA)|TRUNCATE\s+TABLE)\b/i, why: 'deletes database data' },
-]
-
-/** Why a shell command deserves the person's yes before it runs, or undefined. */
-export function riskOf(command: string): string | undefined {
-  return RISKS.find(r => r.pattern.test(command))?.why
-}
-
 const TEST_COMMAND =
   /\b((npm|pnpm|yarn|bun)\s+(run\s+)?test|pytest|vitest|jest|cargo\s+(test|nextest)|go\s+test|dotnet\s+test|mvn\b[^;&|]*\btest|gradlew?\b[^;&|]*\btest|ctest|phpunit|rspec|mix\s+test|deno\s+test|claude\s+plugin\s+test)\b/
 

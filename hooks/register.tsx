@@ -2,7 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
 import type { AgentCard, FileSeen, LiveEntry, PaneView, RouterMode, Signals, Task, TaskStatus, TestState } from '../types'
-import { MODE_SETS, TIERS, agentTranscriptPath, choicesText, describeStep, parseTranscript, isScratch, formatDuration, formatTokens, isOnTier, isPlumbing, prettyModel, isSource, isTestCommand, modeSetFor, parseBrief, riskOf, signalsIn, tierFor } from './rules'
+import { MODE_SETS, TIERS, agentTranscriptPath, choicesText, describeStep, parseTranscript, isScratch, formatDuration, formatTokens, isOnTier, isPlumbing, prettyModel, isSource, isTestCommand, modeSetFor, parseBrief, signalsIn, tierFor } from './rules'
 import type { ChatLine, ModeSet } from './rules'
 import { entryFor, finishEntry, isLive, partialInput } from './live'
 import { BAR_COLORS, BAR_H, barCells, barSvg } from './bar'
@@ -184,7 +184,6 @@ const NEXT_MODE: Record<RouterMode, RouterMode> = { off: 'suggest', suggest: 'au
 
 const BRIEF_PATH = /(^|[\\/])\.stpx[\\/]brief\.md$/
 const EDIT_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit'])
-const SHELL_TOOLS = ['Bash', 'PowerShell'] as const
 const MAX_CONTINUES = 3
 const SWITCH_LIMIT = 30_000
 
@@ -484,13 +483,6 @@ export const register: Register = (on, options) => {
     return r
   })
 
-  for (const tool of SHELL_TOOLS) {
-    on('tool.check', { tool }, async ($, e, next) => {
-      const command = (e.input as { command?: unknown }).command
-      const why = typeof command === 'string' ? riskOf(command) : undefined
-      return why ? { decision: 'ask' as const, reason: `stpx: ${why}. Run it?` } : next(e)
-    }).catch(($, e, next) => next(e))
-  }
 
   on('tool.call', async ($, e, next) => {
     const target = e.tool === 'Write' ? (e as unknown as { file_path?: unknown }).file_path : undefined

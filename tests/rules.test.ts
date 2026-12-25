@@ -1,44 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { TIERS, agentTranscriptPath, isScratch, parseTranscript, describeStep, formatDuration, formatTokens, isOnTier, isPlumbing, prettyModel, isSource, isTestCommand, parseBrief, riskOf, signalsIn } from '../hooks/rules'
-
-test('destructive commands that reach outside the project are flagged', async () => {
-  for (const command of [
-    'rm -rf /',
-    'rm -rf ~/projects',
-    'rm -fr ../other',
-    'sudo rm -r -f /var/lib',
-    'Remove-Item -Recurse -Force C:\\Users\\me',
-    'Remove-Item C:\\data -Recurse',
-    'git push --force origin main',
-    'git push -f',
-    'git reset --hard HEAD~3',
-    'git clean -fdx',
-    'mkfs.ext4 /dev/sdb1',
-    'dd if=image.iso of=/dev/sdb bs=4M',
-    'Format-Volume -DriveLetter E',
-    'psql -c "DROP TABLE users"',
-  ]) {
-    expect(riskOf(command), command).toBeDefined()
-  }
-})
-
-test('everyday commands pass without a prompt', async () => {
-  for (const command of [
-    'rm -rf node_modules',
-    'rm -rf ./dist build',
-    'rm file.txt',
-    'Remove-Item .\\out -Recurse',
-    'git push origin main',
-    'git push --force-with-lease',
-    'git reset --soft HEAD~1',
-    'npm test',
-    'ls -la /',
-    'echo "rm -rf is dangerous"',
-  ]) {
-    expect(riskOf(command), command).toBeUndefined()
-  }
-})
+import { TIERS, agentTranscriptPath, isScratch, parseTranscript, describeStep, formatDuration, formatTokens, isOnTier, isPlumbing, prettyModel, isSource, isTestCommand, parseBrief, signalsIn } from '../hooks/rules'
 
 test('test runners are recognised across stacks', async () => {
   for (const command of ['npm test', 'pnpm run test', 'pytest -q', 'cargo test', 'go test ./...', 'dotnet test', 'npx vitest run', 'claude plugin test .']) {
@@ -99,26 +61,6 @@ test('tokens and durations are formatted for the panel', async () => {
   expect(formatDuration(3_725_000)).toBe('1:02:05')
 })
 
-test('Windows and alias deletes, bare recursive rm and plus-sign force pushes are flagged', async () => {
-  for (const command of [
-    'del /s /q C:\\Users\\me',
-    'erase /S /Q D:\\',
-    'rd /s /q C:\\data',
-    'rmdir /S ..\\other',
-    'rm -r -fo C:\\Users\\me',
-    'ri -Recurse ~\\stuff',
-    'Remove-Item -rec -fo C:\\temp',
-    'rm -r /var/lib',
-    'git push origin +main',
-    'git push -uf origin main',
-  ]) {
-    expect(riskOf(command), command).toBeDefined()
-  }
-  for (const command of ['rd /s /q .\\dist', 'del /s build\\obj', 'rm -r node_modules', 'git push -u origin main', 'git push --follow-tags origin main', 'git push origin main:main']) {
-    expect(riskOf(command), command).toBeUndefined()
-  }
-})
-
 test('only a command whose exit status is the test run counts as a test result', async () => {
   for (const command of ['npm test', 'cd app && npm test', 'npm test 2>&1', 'cargo test --all']) {
     expect(isTestCommand(command), command).toBe(true)
@@ -126,11 +68,6 @@ test('only a command whose exit status is the test run counts as a test result',
   for (const command of ['npm test | tail -5', 'npm test || true', 'npm test; true', 'echo npm test', 'grep pytest notes.md', 'npm test -- --passWithNoTests', 'npm test || exit 0']) {
     expect(isTestCommand(command), command).toBe(false)
   }
-})
-
-test('PowerShell -Force alone is not read as a recursive delete', async () => {
-  expect(riskOf('Remove-Item -Force C:\\temp\\one.txt')).toBeUndefined()
-  expect(riskOf('rm -f /tmp/one.txt')).toBeUndefined()
 })
 
 test('scratch and backup copies are told apart from project files', async () => {
